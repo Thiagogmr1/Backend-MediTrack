@@ -31,6 +31,7 @@ def check_and_send_reminders():
             JOIN medication_schedules ms ON ms.id = d.schedule_id
             JOIN prescriptions p ON p.id = m.prescription_id
             JOIN users u ON u.id = p.patient_id
+            JOIN patient_consent pc ON pc.patient_id = u.id AND pc.status = 'accepted'
             WHERE d.scheduled_date = CURRENT_DATE
             AND d.reminder_sent = FALSE
             AND d.status = 'pending'

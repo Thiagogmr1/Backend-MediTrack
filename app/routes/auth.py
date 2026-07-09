@@ -5,6 +5,7 @@ from app.database import get_connection
 from app.auth import hash_password, verify_password, create_access_token, get_current_user
 from slowapi import Limiter
 from slowapi.util import get_remote_address
+from app.services.whatsapp import send_initial_consent_template
 
 limiter = Limiter(key_func=get_remote_address)
 
@@ -70,6 +71,8 @@ def register_doctor(user: DoctorRegister):
 # REGISTER PATIENT
 # -------------------------
 
+CONSENT_TERM_VERSION = "1.0"  # deve bater com a versão publicada em /politica-de-privacidade
+
 @router.post("/register/patient")
 def register_patient(user: PatientRegister):
     conn = get_connection()
@@ -91,7 +94,23 @@ def register_patient(user: PatientRegister):
                 (user.doctor_id, user_id)
             )
 
+        # Cria o registro de consentimento como 'pending' — obrigatório antes
+        # do primeiro lembrete de medicação (LGPD, dado de saúde é sensível).
+        cursor.execute(
+            "INSERT INTO patient_consent (patient_id, status, term_version) VALUES (%s, %s, %s)",
+            (user_id, "pending", CONSENT_TERM_VERSION)
+        )
+
         conn.commit()
+
+        # Disparo do template de consentimento acontece DEPOIS do commit —
+        # se a Twilio falhar, o cadastro já está salvo; o paciente fica com
+        # status 'pending' e pode ser reenviado depois (não trava o cadastro).
+        try:
+            send_initial_consent_template(user.phone, user.name)
+        except Exception as e:
+            logger.error(f"[Cadastro] Falha ao enviar template de consentimento para paciente {user_id}: {e}")
+
         return {"message": "Paciente cadastrado com sucesso!", "user_id": user_id}
 
     except HTTPException:
