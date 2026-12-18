@@ -1,0 +1,318 @@
+import asyncio
+import json
+import os
+import unittest
+from datetime import time
+from unittest.mock import MagicMock, patch
+from urllib.parse import urlencode
+
+# Garante variáveis mínimas para importação dos módulos em ambiente de teste
+os.environ.setdefault("SECRET_KEY", "test-secret-key-for-unit-tests")
+os.environ.setdefault("TWILIO_ACCOUNT_SID", "AC_TEST")
+os.environ.setdefault("TWILIO_AUTH_TOKEN", "test_auth_token")
+os.environ.setdefault("TWILIO_WHATSAPP_NUMBER", "whatsapp:+14155238886")
+os.environ.setdefault("TWILIO_TEMPLATE_SID", "HX_SINGLE")
+os.environ.setdefault("TWILIO_TEMPLATE_GROUP_SID", "HX_GROUP")
+os.environ.setdefault("TWILIO_TEMPLATE_CONSENT_SID", "HX_CONSENT")
+os.environ["SCHEDULER_ENABLED"] = "false"
+
+import main
+from app.auth import create_access_token
+from app.services import consent_service
+from app.utils import format_whatsapp_to, normalize_br_phone, only_digits, phone_lookup_variants
+
+
+def asgi_request(
+    method: str,
+    path: str,
+    *,
+    query: str = "",
+    headers: dict[str, str] | None = None,
+    json_body: dict | None = None,
+    form_body: dict[str, str] | None = None,
+) -> tuple[int, dict | str]:
+    """Executa requisição HTTP diretamente contra a aplicação ASGI FastAPI (sem depender de httpx)."""
+    raw_headers = []
+    body_bytes = b""
+
+    if json_body is not None:
+        body_bytes = json.dumps(json_body).encode("utf-8")
+        raw_headers.append((b"content-type", b"application/json"))
+    elif form_body is not None:
+        body_bytes = urlencode(form_body).encode("utf-8")
+        raw_headers.append((b"content-type", b"application/x-www-form-urlencoded"))
+
+    raw_headers.append((b"content-length", str(len(body_bytes)).encode("utf-8")))
+    for k, v in (headers or {}).items():
+        raw_headers.append((k.lower().encode("utf-8"), v.encode("utf-8")))
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method.upper(),
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("utf-8"),
+        "query_string": query.encode("utf-8"),
+        "headers": raw_headers,
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+
+    sent = False
+    status_code = 500
+    response_chunks: list[bytes] = []
+
+    async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": body_bytes, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = message["status"]
+        elif message["type"] == "http.response.body":
+            response_chunks.append(message.get("body", b""))
+
+    asyncio.run(main.app(scope, receive, send))
+    raw_body = b"".join(response_chunks).decode("utf-8")
+    try:
+        return status_code, json.loads(raw_body)
+    except Exception:
+        return status_code, raw_body
+
+
+class TestUtils(unittest.TestCase):
+    def test_phone_normalization(self):
+        self.assertEqual(normalize_br_phone("whatsapp:+5511987654321"), "11987654321")
+        self.assertEqual(normalize_br_phone("whatsapp:+551187654321"), "11987654321")
+        self.assertEqual(normalize_br_phone("(11) 98765-4321"), "11987654321")
+        self.assertEqual(normalize_br_phone("+55 (11) 8765-4321"), "11987654321")
+        self.assertEqual(format_whatsapp_to("(11) 98765-4321"), "whatsapp:+5511987654321")
+
+    def test_phone_lookup_variants(self):
+        variants = phone_lookup_variants("whatsapp:+5511987654321")
+        self.assertIn("11987654321", variants)
+        self.assertIn("1187654321", variants)
+        self.assertIn("5511987654321", variants)
+        self.assertIn("551187654321", variants)
+
+    def test_only_digits(self):
+        self.assertEqual(only_digits("123.456.789-00"), "12345678900")
+        self.assertEqual(only_digits(None), "")
+
+
+class TestConsentService(unittest.TestCase):
+    def test_stop_command_variations(self):
+        for msg in [
+            "parar",
+            "PARE",
+            "Parar.",
+            "pare!",
+            "STOP",
+            "cancelar",
+            "Sair",
+            "desativar",
+            "Não quero mais",
+            "pare por favor",
+            "parar lembretes",
+        ]:
+            self.assertTrue(consent_service.is_stop_command(msg), f"Deveria detectar opt-out em: {msg}")
+
+        for non_stop in ["tomei", "ok", "obrigado", "aceitar", ""]:
+            self.assertFalse(consent_service.is_stop_command(non_stop), f"Não deveria detectar opt-out em: {non_stop}")
+
+    def test_reactivate_command_variations(self):
+        for msg in ["ACEITAR", "aceitar!", "reativar", "Ativar", "quero receber"]:
+            self.assertTrue(consent_service.is_reactivate_command(msg), f"Deveria detectar reativação em: {msg}")
+
+    def test_button_accept_and_idempotency(self):
+        cur = MagicMock()
+        res = consent_service.handle_consent_button(cur, (10, 1, "pending", "Maria"), "accept", "SM1")
+        self.assertEqual(res["status"], "accepted")
+        self.assertIsNotNone(res["reply_text"])
+        self.assertEqual(cur.execute.call_count, 2)
+
+        cur.reset_mock()
+        res2 = consent_service.handle_consent_button(cur, (10, 1, "accepted", "Maria"), "accept", "SM2")
+        self.assertEqual(res2["status"], "already_accepted")
+        self.assertEqual(cur.execute.call_count, 0)
+
+    def test_button_decline_pending_vs_accepted(self):
+        cur = MagicMock()
+        res_pending = consent_service.handle_consent_button(cur, (10, 1, "pending", "Maria"), "decline", "SM1")
+        self.assertEqual(res_pending["status"], "declined")
+        self.assertIn("ACEITAR", res_pending["reply_text"])
+
+        cur.reset_mock()
+        res_accepted = consent_service.handle_consent_button(cur, (10, 1, "accepted", "Maria"), "decline", "SM2")
+        self.assertEqual(res_accepted["status"], "revoked")
+        self.assertIn("interrompidos", res_accepted["reply_text"])
+
+    def test_free_text_stop_revokes_consent(self):
+        cur = MagicMock()
+        res = consent_service.handle_consent_free_text(cur, (10, 1, "accepted", "Maria"), "Parar por favor!", "SM3")
+        self.assertEqual(res["status"], "revoked")
+        self.assertEqual(res["action"], "send_freeform_reply")
+        self.assertEqual(cur.execute.call_count, 2)
+
+    def test_free_text_reactivate_from_revoked(self):
+        cur = MagicMock()
+        res = consent_service.handle_consent_free_text(cur, (10, 1, "revoked", "Maria"), "aceitar", "SM4")
+        self.assertEqual(res["action"], "resend_initial_template")
+        self.assertEqual(res["status"], "pending")
+        self.assertEqual(res["patient_name"], "Maria")
+
+    def test_free_text_tomei_passes_through(self):
+        cur = MagicMock()
+        res = consent_service.handle_consent_free_text(cur, (10, 1, "accepted", "Maria"), "Tomei", "SM5")
+        self.assertIsNone(res)
+
+
+class TestSecurityAndRoutes(unittest.TestCase):
+    def setUp(self):
+        self.doctor_token = create_access_token({"sub": "1", "role": "doctor"})
+        self.patient_token = create_access_token({"sub": "2", "role": "patient"})
+
+    def test_profile_requires_auth(self):
+        status, _ = asgi_request("GET", "/auth/profile/2")
+        self.assertEqual(status, 401)
+
+    def test_register_patient_requires_doctor_auth(self):
+        status, _ = asgi_request(
+            "POST",
+            "/auth/register/patient",
+            json_body={"name": "Teste", "cpf": "12345678901", "birth_date": "1990-01-01"},
+        )
+        self.assertEqual(status, 401)
+
+    def test_autocomplete_blocks_idor(self):
+        status, _ = asgi_request(
+            "GET",
+            "/medications/autocomplete",
+            query="q=los&doctor_id=99",
+            headers={"Authorization": f"Bearer {self.doctor_token}"},
+        )
+        self.assertEqual(status, 403)
+
+    @patch("app.routes.doses.get_connection")
+    def test_take_dose_blocks_idor(self, mock_conn):
+        cursor = MagicMock()
+        cursor.fetchone.return_value = None
+        mock_conn.return_value.cursor.return_value = cursor
+
+        status, _ = asgi_request(
+            "POST",
+            "/doses/999/take",
+            headers={"Authorization": f"Bearer {self.patient_token}"},
+        )
+        self.assertEqual(status, 404)
+
+    @patch("app.routes.prescriptions.get_connection")
+    def test_create_prescription_requires_doctor_patient_link(self, mock_conn):
+        cursor = MagicMock()
+        cursor.fetchone.return_value = None
+        mock_conn.return_value.cursor.return_value = cursor
+
+        status, _ = asgi_request(
+            "POST",
+            "/prescriptions/",
+            headers={"Authorization": f"Bearer {self.doctor_token}"},
+            json_body={
+                "doctor_id": 1,
+                "patient_id": 999,
+                "medications": [
+                    {
+                        "name": "Losartana",
+                        "dosage": "50mg",
+                        "start_date": "2026-07-01",
+                        "continuous_use": True,
+                        "schedules": [{"scheduled_time": "08:00"}],
+                    }
+                ],
+            },
+        )
+        self.assertEqual(status, 403)
+
+    @patch("app.routes.prescriptions._generate_doses")
+    @patch("app.routes.prescriptions.get_connection")
+    def test_reactivate_preserves_weekly_flag(self, mock_conn, mock_gen):
+        cursor = MagicMock()
+        cursor.fetchone.return_value = (1,)
+        cursor.fetchall.side_effect = [
+            [(5, None, True, True)],
+            [(7,)],
+        ]
+        mock_conn.return_value.cursor.return_value = cursor
+
+        status, _ = asgi_request(
+            "PATCH",
+            "/prescriptions/1/reactivate",
+            headers={"Authorization": f"Bearer {self.doctor_token}"},
+        )
+        self.assertEqual(status, 200)
+        mock_gen.assert_called_once()
+        self.assertTrue(mock_gen.call_args[0][6])
+
+    @patch("app.routes.webhook.send_freeform_text")
+    @patch("app.routes.webhook.validate_twilio_request", return_value=True)
+    @patch("app.routes.webhook.get_connection")
+    def test_webhook_stop_revokes_and_replies(self, mock_conn, _mock_val, mock_send):
+        cursor = MagicMock()
+        cursor.fetchone.side_effect = [None, (10, 2, "accepted", "Maria")]
+        mock_conn.return_value.cursor.return_value = cursor
+
+        status, body = asgi_request(
+            "POST",
+            "/webhook/whatsapp",
+            form_body={"From": "whatsapp:+5511987654321", "Body": "Parar!", "MessageSid": "SM123"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"status": "revoked"})
+        mock_send.assert_called_once()
+
+    @patch("app.routes.webhook.validate_twilio_request", return_value=True)
+    @patch("app.routes.webhook.get_connection")
+    def test_webhook_tomei_blocked_without_consent(self, mock_conn, _mock_val):
+        cursor = MagicMock()
+        cursor.fetchone.side_effect = [None, (10, 2, "revoked", "Maria")]
+        mock_conn.return_value.cursor.return_value = cursor
+
+        status, body = asgi_request(
+            "POST",
+            "/webhook/whatsapp",
+            form_body={"From": "whatsapp:+5511987654321", "Body": "Tomei", "MessageSid": "SM124"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"status": "consent_required"})
+
+    @patch("app.routes.webhook.validate_twilio_request", return_value=True)
+    @patch("app.routes.webhook.get_connection")
+    def test_webhook_tomei_registers_and_marks_taken(self, mock_conn, _mock_val):
+        cursor = MagicMock()
+        cursor.fetchone.side_effect = [
+            None,
+            (10, 2, "accepted", "Maria"),
+            (55, 2, 100, time(8, 0)),
+        ]
+        cursor.fetchall.return_value = [(55,), (56,)]
+        mock_conn.return_value.cursor.return_value = cursor
+
+        status, body = asgi_request(
+            "POST",
+            "/webhook/whatsapp",
+            form_body={"From": "whatsapp:+5511987654321", "Body": "Tomei", "MessageSid": "SM125"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"status": "success", "doses_registered": 2})
+
+        executed_sqls = " ".join(str(call.args[0]) for call in cursor.execute.call_args_list)
+        self.assertIn("UPDATE doses SET status = 'taken'", executed_sqls)
+
+
+if __name__ == "__main__":
+    unittest.main()

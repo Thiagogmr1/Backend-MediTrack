@@ -1,15 +1,18 @@
+import logging
+from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
-from typing import Optional
+
+from app.auth import hash_password, verify_password, create_access_token, get_current_user, require_role
 from app.database import get_connection
-from app.auth import hash_password, verify_password, create_access_token, get_current_user
-from slowapi import Limiter
-from slowapi.util import get_remote_address
+from app.limiter import limiter
+from app.services import consent_service
 from app.services.whatsapp import send_initial_consent_template
+from app.utils import normalize_br_phone, only_digits
 
-limiter = Limiter(key_func=get_remote_address)
-
+logger = logging.getLogger(__name__)
 router = APIRouter()
+
 
 # -------------------------
 # MODELS
@@ -21,6 +24,7 @@ class DoctorRegister(BaseModel):
     password: str
     birth_date: Optional[str] = None
 
+
 class PatientRegister(BaseModel):
     name: str
     cpf: str
@@ -28,13 +32,16 @@ class PatientRegister(BaseModel):
     phone: Optional[str] = None
     doctor_id: Optional[int] = None
 
+
 class DoctorLogin(BaseModel):
     email: str
     password: str
 
+
 class PatientLogin(BaseModel):
     cpf: str
     birth_date: str
+
 
 # -------------------------
 # REGISTER DOCTOR
@@ -45,14 +52,15 @@ def register_doctor(user: DoctorRegister):
     conn = get_connection()
     cursor = conn.cursor()
     try:
-        cursor.execute("SELECT id FROM users WHERE email = %s", (user.email,))
+        email = user.email.strip().lower()
+        cursor.execute("SELECT id FROM users WHERE LOWER(email) = %s", (email,))
         if cursor.fetchone():
             raise HTTPException(status_code=400, detail="Email já cadastrado")
 
         hashed = hash_password(user.password)
         cursor.execute(
             "INSERT INTO users (name, email, password, role, birth_date) VALUES (%s, %s, %s, %s, %s) RETURNING id",
-            (user.name, user.email, hashed, "doctor", user.birth_date)
+            (user.name.strip(), email, hashed, "doctor", user.birth_date),
         )
         user_id = cursor.fetchone()[0]
         conn.commit()
@@ -60,67 +68,90 @@ def register_doctor(user: DoctorRegister):
 
     except HTTPException:
         raise
-    except Exception:
+    except Exception as e:
         conn.rollback()
+        logger.error(f"[Auth] Erro ao cadastrar médico: {e}")
         raise HTTPException(status_code=500, detail="Erro interno do servidor")
     finally:
         cursor.close()
         conn.close()
+
 
 # -------------------------
 # REGISTER PATIENT
 # -------------------------
 
-CONSENT_TERM_VERSION = "1.0"  # deve bater com a versão publicada em /politica-de-privacidade
-
 @router.post("/register/patient")
-def register_patient(user: PatientRegister):
+def register_patient(
+    user: PatientRegister,
+    current_user: dict = Depends(require_role("doctor")),
+):
+    authenticated_doctor_id = int(current_user.get("sub"))
+    if user.doctor_id is not None and user.doctor_id != authenticated_doctor_id:
+        raise HTTPException(status_code=403, detail="Acesso negado")
+
+    clean_cpf = only_digits(user.cpf)
+    if len(clean_cpf) != 11:
+        raise HTTPException(status_code=400, detail="CPF inválido (informe 11 dígitos)")
+
+    clean_phone = normalize_br_phone(user.phone) if user.phone else None
+
     conn = get_connection()
     cursor = conn.cursor()
     try:
-        cursor.execute("SELECT id FROM users WHERE cpf = %s", (user.cpf,))
+        cursor.execute(
+            "SELECT id FROM users WHERE REGEXP_REPLACE(COALESCE(cpf, ''), '[^0-9]', '', 'g') = %s",
+            (clean_cpf,),
+        )
         if cursor.fetchone():
             raise HTTPException(status_code=400, detail="CPF já cadastrado")
 
         cursor.execute(
             "INSERT INTO users (name, cpf, birth_date, phone, role) VALUES (%s, %s, %s, %s, %s) RETURNING id",
-            (user.name, user.cpf, user.birth_date, user.phone, "patient")
+            (user.name.strip(), clean_cpf, user.birth_date, clean_phone, "patient"),
         )
         user_id = cursor.fetchone()[0]
 
-        if user.doctor_id:
-            cursor.execute(
-                "INSERT INTO doctor_patients (doctor_id, patient_id) VALUES (%s, %s)",
-                (user.doctor_id, user_id)
-            )
-
-        # Cria o registro de consentimento como 'pending' — obrigatório antes
-        # do primeiro lembrete de medicação (LGPD, dado de saúde é sensível).
         cursor.execute(
-            "INSERT INTO patient_consent (patient_id, status, term_version) VALUES (%s, %s, %s)",
-            (user_id, "pending", CONSENT_TERM_VERSION)
+            "INSERT INTO doctor_patients (doctor_id, patient_id) VALUES (%s, %s)",
+            (authenticated_doctor_id, user_id),
+        )
+
+        # Cria o registro de consentimento como 'pending' (LGPD — dado de saúde sensível)
+        consent_service.ensure_consent_record(
+            cursor,
+            patient_id=user_id,
+            term_version=consent_service.CONSENT_TERM_VERSION,
+            source_channel="registration",
         )
 
         conn.commit()
 
-        # Disparo do template de consentimento acontece DEPOIS do commit —
-        # se a Twilio falhar, o cadastro já está salvo; o paciente fica com
-        # status 'pending' e pode ser reenviado depois (não trava o cadastro).
-        try:
-            send_initial_consent_template(user.phone, user.name)
-        except Exception as e:
-            logger.error(f"[Cadastro] Falha ao enviar template de consentimento para paciente {user_id}: {e}")
+        # Disparo do template inicial ocorre após commit para não travar o cadastro
+        consent_sent = False
+        if clean_phone:
+            try:
+                consent_sent = send_initial_consent_template(clean_phone, user.name.strip())
+            except Exception as e:
+                logger.error(f"[Cadastro] Falha ao enviar template de consentimento para paciente {user_id}: {e}")
 
-        return {"message": "Paciente cadastrado com sucesso!", "user_id": user_id}
+        return {
+            "message": "Paciente cadastrado com sucesso!",
+            "user_id": user_id,
+            "consent_status": "pending",
+            "consent_template_sent": consent_sent,
+        }
 
     except HTTPException:
         raise
-    except Exception:
+    except Exception as e:
         conn.rollback()
+        logger.error(f"[Auth] Erro ao cadastrar paciente: {e}")
         raise HTTPException(status_code=500, detail="Erro interno do servidor")
     finally:
         cursor.close()
         conn.close()
+
 
 # -------------------------
 # LOGIN DOCTOR
@@ -133,8 +164,8 @@ def login_doctor(request: Request, user: DoctorLogin):
     cursor = conn.cursor()
     try:
         cursor.execute(
-            "SELECT id, name, password, role FROM users WHERE email = %s AND role = 'doctor'",
-            (user.email,)
+            "SELECT id, name, password, role FROM users WHERE LOWER(email) = %s AND role = 'doctor'",
+            (user.email.strip().lower(),),
         )
         db_user = cursor.fetchone()
 
@@ -152,11 +183,13 @@ def login_doctor(request: Request, user: DoctorLogin):
 
     except HTTPException:
         raise
-    except Exception:
+    except Exception as e:
+        logger.error(f"[Auth] Erro no login de médico: {e}")
         raise HTTPException(status_code=500, detail="Erro interno do servidor")
     finally:
         cursor.close()
         conn.close()
+
 
 # -------------------------
 # LOGIN PATIENT
@@ -165,12 +198,19 @@ def login_doctor(request: Request, user: DoctorLogin):
 @router.post("/login/patient")
 @limiter.limit("5/minute")
 def login_patient(request: Request, user: PatientLogin):
+    clean_cpf = only_digits(user.cpf)
     conn = get_connection()
     cursor = conn.cursor()
     try:
         cursor.execute(
-            "SELECT id, name, role FROM users WHERE cpf = %s AND birth_date = %s AND role = 'patient'",
-            (user.cpf, user.birth_date)
+            """
+            SELECT id, name, role
+            FROM users
+            WHERE REGEXP_REPLACE(COALESCE(cpf, ''), '[^0-9]', '', 'g') = %s
+              AND birth_date = %s
+              AND role = 'patient'
+            """,
+            (clean_cpf, user.birth_date),
         )
         db_user = cursor.fetchone()
 
@@ -188,11 +228,13 @@ def login_patient(request: Request, user: PatientLogin):
 
     except HTTPException:
         raise
-    except Exception:
+    except Exception as e:
+        logger.error(f"[Auth] Erro no login de paciente: {e}")
         raise HTTPException(status_code=500, detail="Erro interno do servidor")
     finally:
         cursor.close()
         conn.close()
+
 
 # -------------------------
 # GET CURRENT USER
@@ -217,23 +259,41 @@ def get_me(current_user: dict = Depends(get_current_user)):
         cursor.close()
         conn.close()
 
+
 # -------------------------
-# GET PATIENT PROFILE
+# GET PATIENT PROFILE (protegido por JWT + ownership)
 # -------------------------
 
 @router.get("/profile/{user_id}")
-def get_patient_profile(user_id: int):
+def get_patient_profile(user_id: int, current_user: dict = Depends(get_current_user)):
+    role = current_user.get("role")
+    requester_id = int(current_user.get("sub"))
+
     conn = get_connection()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
-            SELECT name, cpf, phone, birth_date
-            FROM users
-            WHERE id = %s AND role = 'patient'
-        """, (user_id,))
+        if role == "patient" and requester_id != user_id:
+            raise HTTPException(status_code=403, detail="Acesso negado")
+
+        if role == "doctor":
+            cursor.execute(
+                "SELECT 1 FROM doctor_patients WHERE doctor_id = %s AND patient_id = %s",
+                (requester_id, user_id),
+            )
+            if not cursor.fetchone():
+                raise HTTPException(status_code=403, detail="Acesso negado")
+
+        cursor.execute(
+            """
+            SELECT u.name, u.cpf, u.phone, u.birth_date, COALESCE(pc.status, 'pending') AS consent_status
+            FROM users u
+            LEFT JOIN patient_consent pc ON pc.patient_id = u.id
+            WHERE u.id = %s AND u.role = 'patient'
+            """,
+            (user_id,),
+        )
 
         row = cursor.fetchone()
-
         if not row:
             raise HTTPException(status_code=404, detail="Paciente não encontrado")
 
@@ -241,9 +301,15 @@ def get_patient_profile(user_id: int):
             "name": row[0],
             "cpf": row[1],
             "phone": row[2],
-            "birth_date": str(row[3])
+            "birth_date": str(row[3]),
+            "consent_status": row[4],
         }
 
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[Auth] Erro ao buscar perfil do paciente {user_id}: {e}")
+        raise HTTPException(status_code=500, detail="Erro interno do servidor")
     finally:
         cursor.close()
         conn.close()

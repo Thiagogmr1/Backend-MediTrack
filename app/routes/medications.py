@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Query, Depends
+from fastapi import APIRouter, Query, Depends, HTTPException
 from app.database import get_connection
 from app.auth import require_role
 
@@ -26,6 +26,9 @@ def autocomplete_medications(
     doctor_id: int = Query(..., description="ID do médico para incluir medicamentos personalizados"),
     current_user: dict = Depends(require_role("doctor")),
 ):
+    if int(current_user.get("sub")) != doctor_id:
+        raise HTTPException(status_code=403, detail="Acesso negado")
+
     q_lower = q.strip().lower()
 
     # 1. Filtra base pré-cadastrada
@@ -58,4 +61,4 @@ def autocomplete_medications(
 
     suggestions = base_matches + custom
 
-    return {"suggestions": suggestions[:15]}  # Limita a 15 sugestões no total
+    return {"suggestions": suggestions[:15]}

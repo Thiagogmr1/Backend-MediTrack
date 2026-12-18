@@ -1,13 +1,16 @@
-from fastapi import APIRouter, HTTPException, Depends
-from pydantic import BaseModel, validator
-from typing import List, Optional
-from datetime import datetime
-from app.database import get_connection
-from app.auth import require_role, get_current_user
 import logging
-logger = logging.getLogger(__name__)
+from datetime import date
+from typing import List, Optional
+from fastapi import APIRouter, HTTPException, Depends
+from pydantic import BaseModel, model_validator
 
+from app.auth import require_role, get_current_user
+from app.database import get_connection
+from app.utils import now_brt, today_brt
+
+logger = logging.getLogger(__name__)
 router = APIRouter()
+
 
 # -------------------------
 # MODELS
@@ -15,6 +18,7 @@ router = APIRouter()
 
 class MedicationSchedule(BaseModel):
     scheduled_time: str
+
 
 class MedicationCreate(BaseModel):
     name: str
@@ -28,21 +32,24 @@ class MedicationCreate(BaseModel):
     frequency: Optional[str] = None
     schedules: List[MedicationSchedule]
 
-    @validator("end_date", always=True)
-    def validate_end_date(cls, v, values):
-        if not values.get("continuous_use") and not v:
+    @model_validator(mode="after")
+    def validate_dates(self):
+        if not self.continuous_use and not self.end_date:
             raise ValueError("end_date é obrigatório quando continuous_use é False")
-        if values.get("continuous_use"):
-            return None
-        return v
-    
+        if self.continuous_use:
+            self.end_date = None
+        return self
+
+
 class PrescriptionCreate(BaseModel):
     doctor_id: int
     patient_id: int
     notes: Optional[str] = None
     medications: List[MedicationCreate]
 
+
 class MedicationUpdate(BaseModel):
+    medication_id: Optional[int] = None
     name: Optional[str] = None
     dosage: Optional[str] = None
     indication: Optional[str] = None
@@ -54,9 +61,11 @@ class MedicationUpdate(BaseModel):
     frequency: Optional[str] = None
     schedules: Optional[List[MedicationSchedule]] = None
 
+
 class PrescriptionUpdate(BaseModel):
     notes: Optional[str] = None
     medications: Optional[List[MedicationUpdate]] = None
+
 
 # -------------------------
 # HELPERS
@@ -64,31 +73,65 @@ class PrescriptionUpdate(BaseModel):
 
 CONTINUOUS_USE_DAYS = 90
 
-def _generate_doses(cursor, medication_id: int, schedule_id: int, start_date: str, end_date: Optional[str], continuous_use: bool, weekly: bool = False):
-    logger.info(f"[Doses] weekly={weekly}, continuous_use={continuous_use}, interval={'7 days' if weekly else '1 day'}")
-    interval = '7 days' if weekly else '1 day'
-    
+
+def _generate_doses(
+    cursor,
+    medication_id: int,
+    schedule_id: int,
+    start_date: str,
+    end_date: Optional[str],
+    continuous_use: bool,
+    weekly: bool = False,
+):
+    interval = "7 days" if weekly else "1 day"
+    logger.info(f"[Doses] med={medication_id} weekly={weekly} continuous_use={continuous_use} interval={interval}")
+
     if continuous_use or end_date is None:
         cursor.execute(
-            f"""INSERT INTO doses (medication_id, schedule_id, scheduled_date)
-            SELECT %s, %s, generate_series(%s::date, %s::date + INTERVAL '%s days', '{interval}'::interval)::date""",
-            (medication_id, schedule_id, start_date, start_date, CONTINUOUS_USE_DAYS)
+            f"""
+            INSERT INTO doses (medication_id, schedule_id, scheduled_date)
+            SELECT %s, %s, generate_series(%s::date, %s::date + INTERVAL '%s days', '{interval}'::interval)::date
+            """,
+            (medication_id, schedule_id, start_date, start_date, CONTINUOUS_USE_DAYS),
         )
     else:
         cursor.execute(
-            f"""INSERT INTO doses (medication_id, schedule_id, scheduled_date)
-            SELECT %s, %s, generate_series(%s::date, %s::date, '{interval}'::interval)::date""",
-            (medication_id, schedule_id, start_date, end_date)
+            f"""
+            INSERT INTO doses (medication_id, schedule_id, scheduled_date)
+            SELECT %s, %s, generate_series(%s::date, %s::date, '{interval}'::interval)::date
+            """,
+            (medication_id, schedule_id, start_date, end_date),
         )
 
+
+def _cancel_passed_today_doses(cursor, medication_id: int, schedule_id: int, today: date, current_time):
+    cursor.execute(
+        """
+        UPDATE doses SET status = 'cancelled'
+        WHERE medication_id = %s
+          AND schedule_id = %s
+          AND scheduled_date = %s
+          AND status = 'pending'
+          AND reminder_sent = FALSE
+          AND (
+              SELECT ms2.scheduled_time
+              FROM medication_schedules ms2
+              WHERE ms2.id = %s
+          ) < %s
+        """,
+        (medication_id, schedule_id, today, schedule_id, current_time),
+    )
+
+
 def _assert_doctor_owns_prescription(cursor, prescription_id: int, doctor_id: int):
-    """Lança 403 se a prescrição não pertence ao médico."""
+    """Lança 403 se a prescrição não pertence ao médico ou já foi encerrada."""
     cursor.execute(
         "SELECT id FROM prescriptions WHERE id = %s AND doctor_id = %s AND status != 'ended'",
-        (prescription_id, doctor_id)
+        (prescription_id, doctor_id),
     )
     if not cursor.fetchone():
         raise HTTPException(status_code=403, detail="Acesso negado ou prescrição não encontrada")
+
 
 # -------------------------
 # CREATE PRESCRIPTION
@@ -102,43 +145,71 @@ def create_prescription(prescription: PrescriptionCreate, current_user: dict = D
     conn = get_connection()
     cursor = conn.cursor()
     try:
+        # Valida vínculo médico-paciente
+        cursor.execute(
+            "SELECT 1 FROM doctor_patients WHERE doctor_id = %s AND patient_id = %s",
+            (prescription.doctor_id, prescription.patient_id),
+        )
+        if not cursor.fetchone():
+            raise HTTPException(status_code=403, detail="Paciente não vinculado a este médico")
+
         cursor.execute(
             "INSERT INTO prescriptions (doctor_id, patient_id, notes) VALUES (%s, %s, %s) RETURNING id",
-            (prescription.doctor_id, prescription.patient_id, prescription.notes)
+            (prescription.doctor_id, prescription.patient_id, prescription.notes),
         )
         prescription_id = cursor.fetchone()[0]
 
         for med in prescription.medications:
             cursor.execute(
-                """INSERT INTO medications
+                """
+                INSERT INTO medications
                 (prescription_id, name, dosage, indication, notes, start_date, end_date, continuous_use, weekly, frequency)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
+                """,
                 (
-                    prescription_id, med.name, med.dosage, med.indication,
-                    med.notes, med.start_date, med.end_date,
-                    med.continuous_use, med.weekly, med.frequency
-                )
+                    prescription_id,
+                    med.name,
+                    med.dosage,
+                    med.indication,
+                    med.notes,
+                    med.start_date,
+                    med.end_date,
+                    med.continuous_use,
+                    med.weekly,
+                    med.frequency,
+                ),
             )
             medication_id = cursor.fetchone()[0]
 
             for schedule in med.schedules:
                 cursor.execute(
                     "INSERT INTO medication_schedules (medication_id, scheduled_time) VALUES (%s, %s) RETURNING id",
-                    (medication_id, schedule.scheduled_time)
+                    (medication_id, schedule.scheduled_time),
                 )
                 schedule_id = cursor.fetchone()[0]
-                _generate_doses(cursor, medication_id, schedule_id, med.start_date, med.end_date, med.continuous_use, med.weekly)
+                _generate_doses(
+                    cursor,
+                    medication_id,
+                    schedule_id,
+                    med.start_date,
+                    med.end_date,
+                    med.continuous_use,
+                    med.weekly,
+                )
+
         conn.commit()
         return {"message": "Prescrição criada com sucesso", "prescription_id": prescription_id}
 
     except HTTPException:
         raise
-    except Exception:
+    except Exception as e:
         conn.rollback()
+        logger.error(f"[Prescriptions] Erro ao criar prescrição: {e}")
         raise HTTPException(status_code=500, detail="Erro interno do servidor")
     finally:
         cursor.close()
         conn.close()
+
 
 # -------------------------
 # LIST PRESCRIPTIONS (médico vê todas de um paciente)
@@ -152,24 +223,27 @@ def list_prescriptions(doctor_id: int, patient_id: int, current_user: dict = Dep
     conn = get_connection()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
+        cursor.execute(
+            """
             SELECT
                 p.id,
                 p.notes,
                 p.status,
                 p.created_at,
-                COUNT(m.id) AS total_medications,
+                COUNT(DISTINCT m.id) AS total_medications,
                 BOOL_OR(m.continuous_use) AS has_continuous,
                 MAX(m.end_date) AS latest_end_date,
                 MAX(ms.scheduled_time) AS latest_scheduled_time,
-                ARRAY_AGG(DISTINCT m.name ORDER BY m.name) AS medication_names
+                ARRAY_AGG(DISTINCT m.name ORDER BY m.name) FILTER (WHERE m.name IS NOT NULL) AS medication_names
             FROM prescriptions p
             LEFT JOIN medications m ON m.prescription_id = p.id
             LEFT JOIN medication_schedules ms ON ms.medication_id = m.id
             WHERE p.doctor_id = %s AND p.patient_id = %s
             GROUP BY p.id, p.notes, p.status, p.created_at
             ORDER BY p.created_at DESC
-        """, (doctor_id, patient_id))
+            """,
+            (doctor_id, patient_id),
+        )
 
         rows = cursor.fetchall()
         return [
@@ -182,18 +256,20 @@ def list_prescriptions(doctor_id: int, patient_id: int, current_user: dict = Dep
                 "has_continuous": row[5],
                 "latest_end_date": str(row[6]) if row[6] else None,
                 "latest_scheduled_time": str(row[7]) if row[7] else None,
-                "medication_names": row[8] if row[8] else []
+                "medication_names": row[8] if row[8] else [],
             }
             for row in rows
         ]
 
     except HTTPException:
         raise
-    except Exception:
+    except Exception as e:
+        logger.error(f"[Prescriptions] Erro ao listar prescrições: {e}")
         raise HTTPException(status_code=500, detail="Erro interno do servidor")
     finally:
         cursor.close()
         conn.close()
+
 
 # -------------------------
 # GET PRESCRIPTION DETAIL
@@ -206,17 +282,16 @@ def get_prescription(prescription_id: int, current_user: dict = Depends(require_
     conn = get_connection()
     cursor = conn.cursor()
     try:
-        # Valida ownership
         cursor.execute(
             "SELECT id, notes, status, created_at, patient_id FROM prescriptions WHERE id = %s AND doctor_id = %s",
-            (prescription_id, doctor_id)
+            (prescription_id, doctor_id),
         )
         prescription = cursor.fetchone()
         if not prescription:
             raise HTTPException(status_code=403, detail="Acesso negado ou prescrição não encontrada")
 
-        # Busca medicamentos com horários
-        cursor.execute("""
+        cursor.execute(
+            """
             SELECT
                 m.id,
                 m.name,
@@ -226,6 +301,7 @@ def get_prescription(prescription_id: int, current_user: dict = Depends(require_
                 m.start_date,
                 m.end_date,
                 m.continuous_use,
+                COALESCE(m.weekly, FALSE) AS weekly,
                 m.frequency,
                 m.status,
                 ARRAY_AGG(ms.scheduled_time::text ORDER BY ms.scheduled_time) AS schedules
@@ -233,9 +309,11 @@ def get_prescription(prescription_id: int, current_user: dict = Depends(require_
             JOIN medication_schedules ms ON ms.medication_id = m.id
             WHERE m.prescription_id = %s
             GROUP BY m.id, m.name, m.dosage, m.indication, m.notes,
-                     m.start_date, m.end_date, m.continuous_use, m.frequency, m.status
-            ORDER BY m.name
-        """, (prescription_id,))
+                     m.start_date, m.end_date, m.continuous_use, m.weekly, m.frequency, m.status
+            ORDER BY m.id
+            """,
+            (prescription_id,),
+        )
 
         medications = cursor.fetchall()
         return {
@@ -254,21 +332,24 @@ def get_prescription(prescription_id: int, current_user: dict = Depends(require_
                     "start_date": str(m[5]),
                     "end_date": str(m[6]) if m[6] else None,
                     "continuous_use": m[7],
-                    "frequency": m[8],
-                    "status": m[9],
-                    "schedules": m[10]
+                    "weekly": m[8],
+                    "frequency": m[9],
+                    "status": m[10],
+                    "schedules": m[11],
                 }
                 for m in medications
-            ]
+            ],
         }
 
     except HTTPException:
         raise
-    except Exception:
+    except Exception as e:
+        logger.error(f"[Prescriptions] Erro ao detalhar prescrição {prescription_id}: {e}")
         raise HTTPException(status_code=500, detail="Erro interno do servidor")
     finally:
         cursor.close()
         conn.close()
+
 
 # -------------------------
 # EDIT PRESCRIPTION
@@ -283,27 +364,34 @@ def update_prescription(prescription_id: int, data: PrescriptionUpdate, current_
     try:
         _assert_doctor_owns_prescription(cursor, prescription_id, doctor_id)
 
-        # Atualiza notes da prescrição se enviado
         if data.notes is not None:
             cursor.execute(
                 "UPDATE prescriptions SET notes = %s WHERE id = %s",
-                (data.notes, prescription_id)
+                (data.notes, prescription_id),
             )
 
-        # Atualiza medicamentos se enviados
         if data.medications:
+            now = now_brt()
+            today = now.date()
+            current_time = now.time()
+
             for idx, med in enumerate(data.medications):
-                # Busca o medication_id pelo índice (ordem de criação)
-                cursor.execute(
-                    "SELECT id FROM medications WHERE prescription_id = %s ORDER BY id LIMIT 1 OFFSET %s",
-                    (prescription_id, idx)
-                )
+                # Prioriza matching explícito por medication_id; mantém fallback por ORDER BY id para retrocompatibilidade
+                if med.medication_id is not None:
+                    cursor.execute(
+                        "SELECT id FROM medications WHERE id = %s AND prescription_id = %s",
+                        (med.medication_id, prescription_id),
+                    )
+                else:
+                    cursor.execute(
+                        "SELECT id FROM medications WHERE prescription_id = %s ORDER BY id LIMIT 1 OFFSET %s",
+                        (prescription_id, idx),
+                    )
                 row = cursor.fetchone()
                 if not row:
                     continue
                 medication_id = row[0]
 
-                # Monta update dinâmico apenas com campos enviados
                 fields = []
                 values = []
                 for field in ["name", "dosage", "indication", "notes", "start_date", "end_date", "continuous_use", "weekly", "frequency"]:
@@ -312,55 +400,108 @@ def update_prescription(prescription_id: int, data: PrescriptionUpdate, current_
                         fields.append(f"{field} = %s")
                         values.append(val)
 
+                # Ao mudar para uso contínuo, limpa end_date explicitamente
+                if med.continuous_use is True and med.end_date is None:
+                    fields.append("end_date = NULL")
+
                 if fields:
                     values.append(medication_id)
                     cursor.execute(
                         f"UPDATE medications SET {', '.join(fields)} WHERE id = %s",
-                        values
+                        values,
                     )
 
-                # Atualiza horários se enviados
-                if med.schedules is not None:
-                    # Deleta todas as doses não confirmadas (sem dose_log)
-                    cursor.execute("""
+                needs_dose_regeneration = (
+                    med.schedules is not None
+                    or med.start_date is not None
+                    or med.end_date is not None
+                    or med.continuous_use is not None
+                    or med.weekly is not None
+                )
+
+                if needs_dose_regeneration:
+                    # Remove apenas doses futuras (ou de hoje) ainda não confirmadas, preservando histórico passado
+                    cursor.execute(
+                        """
                         DELETE FROM doses
                         WHERE medication_id = %s
-                        AND id NOT IN (SELECT dose_id FROM dose_logs)
-                    """, (medication_id,))
-
-                    # Agora pode deletar os schedules com segurança
-                    cursor.execute("DELETE FROM medication_schedules WHERE medication_id = %s", (medication_id,))
-
-                    # Busca start_date e end_date atualizados do medicamento
-                    cursor.execute(
-                         "SELECT start_date, end_date, continuous_use, weekly FROM medications WHERE id = %s",
-                        (medication_id,)
+                          AND scheduled_date >= %s
+                          AND id NOT IN (SELECT dose_id FROM dose_logs)
+                        """,
+                        (medication_id, today),
                     )
-                    med_row = cursor.fetchone()
-                    start_date = str(med_row[0])
-                    end_date = str(med_row[1]) if med_row[1] else None
-                    continuous_use = med_row[2]
-                    weekly = med_row[3]
 
-                    for schedule in med.schedules:
+                    cursor.execute(
+                        "SELECT start_date, end_date, continuous_use, COALESCE(weekly, FALSE) FROM medications WHERE id = %s",
+                        (medication_id,),
+                    )
+                    med_start, med_end, med_continuous, med_weekly = cursor.fetchone()
+                    gen_start = max(med_start, today)
+
+                    if med.schedules is not None:
+                        # Remove apenas horários sem doses confirmadas associadas (evita erro de FK)
                         cursor.execute(
-                            "INSERT INTO medication_schedules (medication_id, scheduled_time) VALUES (%s, %s) RETURNING id",
-                            (medication_id, schedule.scheduled_time)
+                            """
+                            DELETE FROM medication_schedules
+                            WHERE medication_id = %s
+                              AND id NOT IN (SELECT DISTINCT schedule_id FROM doses WHERE medication_id = %s)
+                            """,
+                            (medication_id, medication_id),
                         )
-                        schedule_id = cursor.fetchone()[0]
-                        _generate_doses(cursor, medication_id, schedule_id, start_date, end_date, continuous_use, weekly)
+
+                        target_schedule_ids = []
+                        for schedule in med.schedules:
+                            # Reaproveita horário se ainda existir (por ter histórico) ou cria novo
+                            cursor.execute(
+                                """
+                                SELECT id FROM medication_schedules
+                                WHERE medication_id = %s AND scheduled_time = %s
+                                LIMIT 1
+                                """,
+                                (medication_id, schedule.scheduled_time),
+                            )
+                            existing = cursor.fetchone()
+                            if existing:
+                                target_schedule_ids.append(existing[0])
+                            else:
+                                cursor.execute(
+                                    "INSERT INTO medication_schedules (medication_id, scheduled_time) VALUES (%s, %s) RETURNING id",
+                                    (medication_id, schedule.scheduled_time),
+                                )
+                                target_schedule_ids.append(cursor.fetchone()[0])
+                    else:
+                        cursor.execute(
+                            "SELECT id FROM medication_schedules WHERE medication_id = %s",
+                            (medication_id,),
+                        )
+                        target_schedule_ids = [r[0] for r in cursor.fetchall()]
+
+                    if med_continuous or med_end is None or med_end >= gen_start:
+                        for schedule_id in target_schedule_ids:
+                            _generate_doses(
+                                cursor,
+                                medication_id,
+                                schedule_id,
+                                str(gen_start),
+                                str(med_end) if med_end else None,
+                                med_continuous,
+                                med_weekly,
+                            )
+                            _cancel_passed_today_doses(cursor, medication_id, schedule_id, today, current_time)
 
         conn.commit()
         return {"message": "Prescrição atualizada com sucesso"}
 
     except HTTPException:
         raise
-    except Exception:
+    except Exception as e:
         conn.rollback()
+        logger.error(f"[Prescriptions] Erro ao atualizar prescrição {prescription_id}: {e}")
         raise HTTPException(status_code=500, detail="Erro interno do servidor")
     finally:
         cursor.close()
         conn.close()
+
 
 # -------------------------
 # SUSPEND PRESCRIPTION
@@ -375,37 +516,45 @@ def suspend_prescription(prescription_id: int, current_user: dict = Depends(requ
     try:
         _assert_doctor_owns_prescription(cursor, prescription_id, doctor_id)
 
-        # Suspende prescrição e todos os medicamentos ativos
         cursor.execute(
             "UPDATE prescriptions SET status = 'suspended' WHERE id = %s",
-            (prescription_id,)
+            (prescription_id,),
         )
         cursor.execute(
             "UPDATE medications SET status = 'suspended' WHERE prescription_id = %s AND status = 'active'",
-            (prescription_id,)
+            (prescription_id,),
         )
 
-        # Cancela doses futuras não confirmadas (mantém histórico passado)
-        cursor.execute("""
+        # Cancela doses futuras e de hoje cujo lembrete ainda não foi enviado (mantém histórico passado)
+        today = today_brt()
+        cursor.execute(
+            """
             UPDATE doses SET status = 'cancelled'
             WHERE medication_id IN (
                 SELECT id FROM medications WHERE prescription_id = %s
             )
-            AND scheduled_date > CURRENT_DATE
-            AND id NOT IN (SELECT dose_id FROM dose_logs)
-        """, (prescription_id,))
+              AND (
+                  scheduled_date > %s
+                  OR (scheduled_date = %s AND reminder_sent = FALSE)
+              )
+              AND id NOT IN (SELECT dose_id FROM dose_logs)
+            """,
+            (prescription_id, today, today),
+        )
 
         conn.commit()
         return {"message": "Prescrição suspensa com sucesso"}
 
     except HTTPException:
         raise
-    except Exception:
+    except Exception as e:
         conn.rollback()
+        logger.error(f"[Prescriptions] Erro ao suspender prescrição {prescription_id}: {e}")
         raise HTTPException(status_code=500, detail="Erro interno do servidor")
     finally:
         cursor.close()
         conn.close()
+
 
 # -------------------------
 # REACTIVATE PRESCRIPTION
@@ -418,60 +567,58 @@ def reactivate_prescription(prescription_id: int, current_user: dict = Depends(r
     conn = get_connection()
     cursor = conn.cursor()
     try:
-        # Valida ownership e que está suspensa
         cursor.execute(
             "SELECT id FROM prescriptions WHERE id = %s AND doctor_id = %s AND status = 'suspended'",
-            (prescription_id, doctor_id)
+            (prescription_id, doctor_id),
         )
         if not cursor.fetchone():
             raise HTTPException(status_code=403, detail="Prescrição não encontrada ou não está suspensa")
 
-        # Reativa prescrição e medicamentos
         cursor.execute(
             "UPDATE prescriptions SET status = 'active' WHERE id = %s",
-            (prescription_id,)
+            (prescription_id,),
         )
         cursor.execute(
             "UPDATE medications SET status = 'active' WHERE prescription_id = %s AND status = 'suspended'",
-            (prescription_id,)
+            (prescription_id,),
         )
 
-        # Busca medicamentos para gerar novas doses a partir de hoje
-        cursor.execute("""
-            SELECT id, end_date, continuous_use
+        # Busca medicamentos ativos incluindo a flag weekly
+        cursor.execute(
+            """
+            SELECT id, end_date, continuous_use, COALESCE(weekly, FALSE)
             FROM medications
             WHERE prescription_id = %s AND status = 'active'
-        """, (prescription_id,))
+            """,
+            (prescription_id,),
+        )
         medications = cursor.fetchall()
 
-        today = datetime.now().date()
+        now = now_brt()
+        today = now.date()
+        current_time = now.time()
 
-        for med_row in medications:
-            medication_id = med_row[0]
-            end_date = med_row[1]
-            continuous_use = med_row[2]
-
-            # Ignora medicamentos com end_date já vencido
+        for medication_id, end_date, continuous_use, weekly in medications:
             if not continuous_use and end_date and end_date < today:
                 continue
 
             cursor.execute(
                 "SELECT id FROM medication_schedules WHERE medication_id = %s",
-                (medication_id,)
+                (medication_id,),
             )
             schedules = cursor.fetchall()
 
-            for schedule_row in schedules:
-                schedule_id = schedule_row[0]
-
-                # Remove todas as doses não confirmadas a partir de hoje (cancelled e pending)
-                cursor.execute("""
+            for (schedule_id,) in schedules:
+                cursor.execute(
+                    """
                     DELETE FROM doses
                     WHERE medication_id = %s
-                    AND schedule_id = %s
-                    AND scheduled_date >= %s
-                    AND id NOT IN (SELECT dose_id FROM dose_logs)
-                """, (medication_id, schedule_id, today))
+                      AND schedule_id = %s
+                      AND scheduled_date >= %s
+                      AND id NOT IN (SELECT dose_id FROM dose_logs)
+                    """,
+                    (medication_id, schedule_id, today),
+                )
 
                 _generate_doses(
                     cursor,
@@ -479,35 +626,25 @@ def reactivate_prescription(prescription_id: int, current_user: dict = Depends(r
                     schedule_id,
                     str(today),
                     str(end_date) if end_date else None,
-                    continuous_use
+                    continuous_use,
+                    weekly,
                 )
 
-                # Cancela doses de hoje cujo horário já passou
-                cursor.execute("""
-                    UPDATE doses SET status = 'cancelled'
-                    WHERE medication_id = %s
-                    AND schedule_id = %s
-                    AND scheduled_date = %s
-                    AND status = 'pending'
-                    AND reminder_sent = FALSE
-                    AND (
-                        SELECT ms2.scheduled_time
-                        FROM medication_schedules ms2
-                        WHERE ms2.id = %s
-                    ) < CURRENT_TIME
-                """, (medication_id, schedule_id, today, schedule_id))
+                _cancel_passed_today_doses(cursor, medication_id, schedule_id, today, current_time)
 
         conn.commit()
         return {"message": "Prescrição reativada com sucesso"}
 
     except HTTPException:
         raise
-    except Exception:
+    except Exception as e:
         conn.rollback()
+        logger.error(f"[Prescriptions] Erro ao reativar prescrição {prescription_id}: {e}")
         raise HTTPException(status_code=500, detail="Erro interno do servidor")
     finally:
         cursor.close()
         conn.close()
+
 
 # -------------------------
 # DELETE PRESCRIPTION (soft delete)
@@ -522,43 +659,47 @@ def delete_prescription(prescription_id: int, current_user: dict = Depends(requi
     try:
         _assert_doctor_owns_prescription(cursor, prescription_id, doctor_id)
 
-        # Soft delete: marca como encerrada sem remover dados
         cursor.execute(
             "UPDATE prescriptions SET status = 'ended' WHERE id = %s",
-            (prescription_id,)
+            (prescription_id,),
         )
         cursor.execute(
             "UPDATE medications SET status = 'ended' WHERE prescription_id = %s",
-            (prescription_id,)
+            (prescription_id,),
         )
 
-        # Cancela todas as doses futuras não confirmadas
-        cursor.execute("""
+        today = today_brt()
+        cursor.execute(
+            """
             UPDATE doses SET status = 'cancelled'
             WHERE medication_id IN (
                 SELECT id FROM medications WHERE prescription_id = %s
             )
-                        AND (
-                scheduled_date > CURRENT_DATE
-                OR (scheduled_date = CURRENT_DATE AND reminder_sent = FALSE)
-            )
-            AND id NOT IN (SELECT dose_id FROM dose_logs)
-        """, (prescription_id,))
+              AND (
+                  scheduled_date > %s
+                  OR (scheduled_date = %s AND reminder_sent = FALSE)
+              )
+              AND id NOT IN (SELECT dose_id FROM dose_logs)
+            """,
+            (prescription_id, today, today),
+        )
 
         conn.commit()
         return {"message": "Prescrição encerrada com sucesso"}
 
     except HTTPException:
         raise
-    except Exception:
+    except Exception as e:
         conn.rollback()
+        logger.error(f"[Prescriptions] Erro ao encerrar prescrição {prescription_id}: {e}")
         raise HTTPException(status_code=500, detail="Erro interno do servidor")
     finally:
         cursor.close()
         conn.close()
 
+
 # -------------------------
-# GET PATIENT MEDICATIONS (rota original — mantida)
+# GET PATIENT MEDICATIONS
 # -------------------------
 
 @router.get("/patient/{patient_id}")
@@ -569,7 +710,8 @@ def get_patient_medications(patient_id: int, current_user: dict = Depends(get_cu
     conn = get_connection()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
+        cursor.execute(
+            """
             SELECT
                 m.id AS medication_id,
                 m.name,
@@ -578,16 +720,20 @@ def get_patient_medications(patient_id: int, current_user: dict = Depends(get_cu
                 m.notes,
                 m.start_date,
                 m.end_date,
+                COALESCE(m.weekly, FALSE) AS weekly,
                 ARRAY_AGG(ms.scheduled_time::text ORDER BY ms.scheduled_time) AS schedules
             FROM medications m
             JOIN prescriptions p ON p.id = m.prescription_id
             JOIN medication_schedules ms ON ms.medication_id = m.id
             WHERE p.patient_id = %s
-            AND m.status = 'active'
-            AND (m.end_date IS NULL OR m.end_date >= CURRENT_DATE)
-            GROUP BY m.id, m.name, m.dosage, m.indication, m.notes, m.start_date, m.end_date
+              AND p.status = 'active'
+              AND m.status = 'active'
+              AND (m.end_date IS NULL OR m.end_date >= %s)
+            GROUP BY m.id, m.name, m.dosage, m.indication, m.notes, m.start_date, m.end_date, m.weekly
             ORDER BY m.name
-        """, (patient_id,))
+            """,
+            (patient_id, today_brt()),
+        )
 
         rows = cursor.fetchall()
         return [
@@ -599,14 +745,16 @@ def get_patient_medications(patient_id: int, current_user: dict = Depends(get_cu
                 "notes": row[4],
                 "start_date": str(row[5]),
                 "end_date": str(row[6]) if row[6] else None,
-                "schedules": row[7]
+                "weekly": row[7],
+                "schedules": row[8],
             }
             for row in rows
         ]
 
     except HTTPException:
         raise
-    except Exception:
+    except Exception as e:
+        logger.error(f"[Prescriptions] Erro ao buscar medicamentos do paciente {patient_id}: {e}")
         raise HTTPException(status_code=500, detail="Erro interno do servidor")
     finally:
         cursor.close()
