@@ -44,35 +44,6 @@ tests/
 
 ---
 
-## Variáveis de Ambiente (`.env`)
-
-```env
-# Banco de Dados (use DATABASE_URL em produção/Railway OU as variáveis DB_*)
-DATABASE_URL=postgresql://user:password@host:port/dbname
-DB_HOST=localhost
-DB_PORT=5432
-DB_NAME=meditrack
-DB_USER=postgres
-DB_PASSWORD=sua_senha
-
-# Segurança e CORS
-SECRET_KEY=chave_secreta_forte
-ALLOWED_ORIGINS=http://localhost:3000
-
-# Scheduler (defina false para pausar disparos sem derrubar a API)
-SCHEDULER_ENABLED=true
-
-# Twilio WhatsApp
-TWILIO_ACCOUNT_SID=AC...
-TWILIO_AUTH_TOKEN=...
-TWILIO_WHATSAPP_NUMBER=whatsapp:+55...
-TWILIO_TEMPLATE_SID=HX...
-TWILIO_TEMPLATE_GROUP_SID=HX...
-TWILIO_TEMPLATE_CONSENT_SID=HX...
-```
-
----
-
 ## Migrações de Banco de Dados
 
 Execute os scripts em `migrations/` no PostgreSQL (ex.: via pgAdmin). Os scripts são idempotentes:
