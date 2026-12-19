@@ -122,6 +122,7 @@ def renew_continuous_medications():
                 m.id AS medication_id,
                 ms.id AS schedule_id,
                 COALESCE(m.weekly, FALSE) AS weekly,
+                m.weekdays,
                 MAX(d.scheduled_date) AS last_scheduled_date
             FROM medications m
             JOIN prescriptions p ON p.id = m.prescription_id
@@ -130,7 +131,7 @@ def renew_continuous_medications():
             WHERE m.continuous_use = TRUE
               AND m.status = 'active'
               AND p.status = 'active'
-            GROUP BY m.id, ms.id, m.weekly
+            GROUP BY m.id, ms.id, m.weekly, m.weekdays
             HAVING MAX(d.scheduled_date) IS NULL OR MAX(d.scheduled_date) <= %s
             """,
             (threshold_date,),
@@ -139,24 +140,39 @@ def renew_continuous_medications():
         rows = cursor.fetchall()
         renewed_count = 0
 
-        for medication_id, schedule_id, weekly, last_date in rows:
-            step_days = 7 if weekly else 1
-            interval = "7 days" if weekly else "1 day"
+        for medication_id, schedule_id, weekly, weekdays, last_date in rows:
+            clean_weekdays = sorted(set(weekdays)) if weekdays else None
 
-            if last_date is None or last_date < today:
-                next_start = today
+            if weekly and clean_weekdays:
+                next_start = today if (last_date is None or last_date < today) else last_date + timedelta(days=1)
+                next_end = next_start + timedelta(days=CONTINUOUS_RENEWAL_EXTENSION_DAYS)
+                cursor.execute(
+                    """
+                    INSERT INTO doses (medication_id, schedule_id, scheduled_date)
+                    SELECT %s, %s, gs::date
+                    FROM generate_series(%s::date, %s::date, '1 day'::interval) AS gs
+                    WHERE (EXTRACT(ISODOW FROM gs)::int - 1) = ANY(%s)
+                    """,
+                    (medication_id, schedule_id, next_start, next_end, clean_weekdays),
+                )
             else:
-                next_start = last_date + timedelta(days=step_days)
+                step_days = 7 if weekly else 1
+                interval = "7 days" if weekly else "1 day"
 
-            next_end = next_start + timedelta(days=CONTINUOUS_RENEWAL_EXTENSION_DAYS)
+                if last_date is None or last_date < today:
+                    next_start = today
+                else:
+                    next_start = last_date + timedelta(days=step_days)
 
-            cursor.execute(
-                f"""
-                INSERT INTO doses (medication_id, schedule_id, scheduled_date)
-                SELECT %s, %s, generate_series(%s::date, %s::date, '{interval}'::interval)::date
-                """,
-                (medication_id, schedule_id, next_start, next_end),
-            )
+                next_end = next_start + timedelta(days=CONTINUOUS_RENEWAL_EXTENSION_DAYS)
+
+                cursor.execute(
+                    f"""
+                    INSERT INTO doses (medication_id, schedule_id, scheduled_date)
+                    SELECT %s, %s, generate_series(%s::date, %s::date, '{interval}'::interval)::date
+                    """,
+                    (medication_id, schedule_id, next_start, next_end),
+                )
             renewed_count += 1
 
         if renewed_count:

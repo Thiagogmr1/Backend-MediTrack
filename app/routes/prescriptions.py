@@ -20,6 +20,17 @@ class MedicationSchedule(BaseModel):
     scheduled_time: str
 
 
+def _validate_weekdays(weekdays: Optional[List[int]]) -> Optional[List[int]]:
+    if weekdays is None:
+        return None
+    if len(weekdays) == 0:
+        return []
+    invalid = [d for d in weekdays if d < 0 or d > 6]
+    if invalid:
+        raise ValueError("weekdays deve conter apenas inteiros entre 0 (Seg) e 6 (Dom)")
+    return sorted(set(weekdays))
+
+
 class MedicationCreate(BaseModel):
     name: str
     dosage: str
@@ -29,15 +40,22 @@ class MedicationCreate(BaseModel):
     end_date: Optional[str] = None
     continuous_use: bool = False
     weekly: bool = False
+    weekdays: Optional[List[int]] = None
     frequency: Optional[str] = None
     schedules: List[MedicationSchedule]
 
     @model_validator(mode="after")
-    def validate_dates(self):
+    def validate_fields(self):
         if not self.continuous_use and not self.end_date:
             raise ValueError("end_date é obrigatório quando continuous_use é False")
         if self.continuous_use:
             self.end_date = None
+
+        normalized = _validate_weekdays(self.weekdays)
+        if not self.weekly or not normalized:
+            self.weekdays = None
+        else:
+            self.weekdays = normalized
         return self
 
 
@@ -58,8 +76,15 @@ class MedicationUpdate(BaseModel):
     end_date: Optional[str] = None
     continuous_use: Optional[bool] = None
     weekly: Optional[bool] = None
+    weekdays: Optional[List[int]] = None
     frequency: Optional[str] = None
     schedules: Optional[List[MedicationSchedule]] = None
+
+    @model_validator(mode="after")
+    def validate_fields(self):
+        if self.weekdays is not None:
+            self.weekdays = _validate_weekdays(self.weekdays)
+        return self
 
 
 class PrescriptionUpdate(BaseModel):
@@ -82,7 +107,37 @@ def _generate_doses(
     end_date: Optional[str],
     continuous_use: bool,
     weekly: bool = False,
+    weekdays: Optional[List[int]] = None,
 ):
+    clean_weekdays = sorted(set(weekdays)) if weekdays else None
+
+    if weekly and clean_weekdays:
+        logger.info(
+            f"[Doses] med={medication_id} weekly=True weekdays={clean_weekdays} continuous_use={continuous_use}"
+        )
+        # EXTRACT(ISODOW FROM gs)::int - 1 mapeia exatamente para Python date.weekday() (0=Seg .. 6=Dom)
+        if continuous_use or end_date is None:
+            cursor.execute(
+                """
+                INSERT INTO doses (medication_id, schedule_id, scheduled_date)
+                SELECT %s, %s, gs::date
+                FROM generate_series(%s::date, %s::date + INTERVAL '%s days', '1 day'::interval) AS gs
+                WHERE (EXTRACT(ISODOW FROM gs)::int - 1) = ANY(%s)
+                """,
+                (medication_id, schedule_id, start_date, start_date, CONTINUOUS_USE_DAYS, clean_weekdays),
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO doses (medication_id, schedule_id, scheduled_date)
+                SELECT %s, %s, gs::date
+                FROM generate_series(%s::date, %s::date, '1 day'::interval) AS gs
+                WHERE (EXTRACT(ISODOW FROM gs)::int - 1) = ANY(%s)
+                """,
+                (medication_id, schedule_id, start_date, end_date, clean_weekdays),
+            )
+        return
+
     interval = "7 days" if weekly else "1 day"
     logger.info(f"[Doses] med={medication_id} weekly={weekly} continuous_use={continuous_use} interval={interval}")
 
@@ -163,8 +218,8 @@ def create_prescription(prescription: PrescriptionCreate, current_user: dict = D
             cursor.execute(
                 """
                 INSERT INTO medications
-                (prescription_id, name, dosage, indication, notes, start_date, end_date, continuous_use, weekly, frequency)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
+                (prescription_id, name, dosage, indication, notes, start_date, end_date, continuous_use, weekly, weekdays, frequency)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
                 """,
                 (
                     prescription_id,
@@ -176,6 +231,7 @@ def create_prescription(prescription: PrescriptionCreate, current_user: dict = D
                     med.end_date,
                     med.continuous_use,
                     med.weekly,
+                    med.weekdays,
                     med.frequency,
                 ),
             )
@@ -195,6 +251,7 @@ def create_prescription(prescription: PrescriptionCreate, current_user: dict = D
                     med.end_date,
                     med.continuous_use,
                     med.weekly,
+                    med.weekdays,
                 )
 
         conn.commit()
@@ -302,6 +359,7 @@ def get_prescription(prescription_id: int, current_user: dict = Depends(require_
                 m.end_date,
                 m.continuous_use,
                 COALESCE(m.weekly, FALSE) AS weekly,
+                m.weekdays,
                 m.frequency,
                 m.status,
                 ARRAY_AGG(ms.scheduled_time::text ORDER BY ms.scheduled_time) AS schedules
@@ -309,7 +367,7 @@ def get_prescription(prescription_id: int, current_user: dict = Depends(require_
             JOIN medication_schedules ms ON ms.medication_id = m.id
             WHERE m.prescription_id = %s
             GROUP BY m.id, m.name, m.dosage, m.indication, m.notes,
-                     m.start_date, m.end_date, m.continuous_use, m.weekly, m.frequency, m.status
+                     m.start_date, m.end_date, m.continuous_use, m.weekly, m.weekdays, m.frequency, m.status
             ORDER BY m.id
             """,
             (prescription_id,),
@@ -333,9 +391,10 @@ def get_prescription(prescription_id: int, current_user: dict = Depends(require_
                     "end_date": str(m[6]) if m[6] else None,
                     "continuous_use": m[7],
                     "weekly": m[8],
-                    "frequency": m[9],
-                    "status": m[10],
-                    "schedules": m[11],
+                    "weekdays": m[9],
+                    "frequency": m[10],
+                    "status": m[11],
+                    "schedules": m[12],
                 }
                 for m in medications
             ],
@@ -404,6 +463,16 @@ def update_prescription(prescription_id: int, data: PrescriptionUpdate, current_
                 if med.continuous_use is True and med.end_date is None:
                     fields.append("end_date = NULL")
 
+                # Trata weekdays: se weekly=False ou weekdays=[], limpa para NULL; se lista válida, salva
+                if med.weekly is False:
+                    fields.append("weekdays = NULL")
+                elif med.weekdays is not None:
+                    if len(med.weekdays) == 0:
+                        fields.append("weekdays = NULL")
+                    else:
+                        fields.append("weekdays = %s")
+                        values.append(med.weekdays)
+
                 if fields:
                     values.append(medication_id)
                     cursor.execute(
@@ -417,6 +486,7 @@ def update_prescription(prescription_id: int, data: PrescriptionUpdate, current_
                     or med.end_date is not None
                     or med.continuous_use is not None
                     or med.weekly is not None
+                    or med.weekdays is not None
                 )
 
                 if needs_dose_regeneration:
@@ -432,10 +502,10 @@ def update_prescription(prescription_id: int, data: PrescriptionUpdate, current_
                     )
 
                     cursor.execute(
-                        "SELECT start_date, end_date, continuous_use, COALESCE(weekly, FALSE) FROM medications WHERE id = %s",
+                        "SELECT start_date, end_date, continuous_use, COALESCE(weekly, FALSE), weekdays FROM medications WHERE id = %s",
                         (medication_id,),
                     )
-                    med_start, med_end, med_continuous, med_weekly = cursor.fetchone()
+                    med_start, med_end, med_continuous, med_weekly, med_weekdays = cursor.fetchone()
                     gen_start = max(med_start, today)
 
                     if med.schedules is not None:
@@ -486,6 +556,7 @@ def update_prescription(prescription_id: int, data: PrescriptionUpdate, current_
                                 str(med_end) if med_end else None,
                                 med_continuous,
                                 med_weekly,
+                                med_weekdays,
                             )
                             _cancel_passed_today_doses(cursor, medication_id, schedule_id, today, current_time)
 
@@ -583,10 +654,10 @@ def reactivate_prescription(prescription_id: int, current_user: dict = Depends(r
             (prescription_id,),
         )
 
-        # Busca medicamentos ativos incluindo a flag weekly
+        # Busca medicamentos ativos incluindo as flags weekly e weekdays
         cursor.execute(
             """
-            SELECT id, end_date, continuous_use, COALESCE(weekly, FALSE)
+            SELECT id, end_date, continuous_use, COALESCE(weekly, FALSE), weekdays
             FROM medications
             WHERE prescription_id = %s AND status = 'active'
             """,
@@ -598,7 +669,7 @@ def reactivate_prescription(prescription_id: int, current_user: dict = Depends(r
         today = now.date()
         current_time = now.time()
 
-        for medication_id, end_date, continuous_use, weekly in medications:
+        for medication_id, end_date, continuous_use, weekly, weekdays in medications:
             if not continuous_use and end_date and end_date < today:
                 continue
 
@@ -628,6 +699,7 @@ def reactivate_prescription(prescription_id: int, current_user: dict = Depends(r
                     str(end_date) if end_date else None,
                     continuous_use,
                     weekly,
+                    weekdays,
                 )
 
                 _cancel_passed_today_doses(cursor, medication_id, schedule_id, today, current_time)
@@ -721,6 +793,7 @@ def get_patient_medications(patient_id: int, current_user: dict = Depends(get_cu
                 m.start_date,
                 m.end_date,
                 COALESCE(m.weekly, FALSE) AS weekly,
+                m.weekdays,
                 ARRAY_AGG(ms.scheduled_time::text ORDER BY ms.scheduled_time) AS schedules
             FROM medications m
             JOIN prescriptions p ON p.id = m.prescription_id
@@ -729,7 +802,7 @@ def get_patient_medications(patient_id: int, current_user: dict = Depends(get_cu
               AND p.status = 'active'
               AND m.status = 'active'
               AND (m.end_date IS NULL OR m.end_date >= %s)
-            GROUP BY m.id, m.name, m.dosage, m.indication, m.notes, m.start_date, m.end_date, m.weekly
+            GROUP BY m.id, m.name, m.dosage, m.indication, m.notes, m.start_date, m.end_date, m.weekly, m.weekdays
             ORDER BY m.name
             """,
             (patient_id, today_brt()),
@@ -746,7 +819,8 @@ def get_patient_medications(patient_id: int, current_user: dict = Depends(get_cu
                 "start_date": str(row[5]),
                 "end_date": str(row[6]) if row[6] else None,
                 "weekly": row[7],
-                "schedules": row[8],
+                "weekdays": row[8],
+                "schedules": row[9],
             }
             for row in rows
         ]

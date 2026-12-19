@@ -2,7 +2,7 @@ import asyncio
 import json
 import os
 import unittest
-from datetime import time
+from datetime import date, time
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlencode
 
@@ -244,7 +244,7 @@ class TestSecurityAndRoutes(unittest.TestCase):
         cursor = MagicMock()
         cursor.fetchone.return_value = (1,)
         cursor.fetchall.side_effect = [
-            [(5, None, True, True)],
+            [(5, None, True, True, [0, 2, 4])],
             [(7,)],
         ]
         mock_conn.return_value.cursor.return_value = cursor
@@ -256,7 +256,109 @@ class TestSecurityAndRoutes(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         mock_gen.assert_called_once()
+        # Argumentos posicionais: weekly=True e weekdays=[0, 2, 4]
         self.assertTrue(mock_gen.call_args[0][6])
+        self.assertEqual(mock_gen.call_args[0][7], [0, 2, 4])
+
+    def test_weekdays_schema_validation(self):
+        from app.routes.prescriptions import MedicationCreate, MedicationSchedule
+        from pydantic import ValidationError
+
+        # Normaliza, ordena e deduplica
+        med = MedicationCreate(
+            name="Vitamina D",
+            dosage="7000 UI",
+            start_date="2026-07-01",
+            continuous_use=True,
+            weekly=True,
+            weekdays=[4, 0, 2, 0],
+            schedules=[MedicationSchedule(scheduled_time="08:00")],
+        )
+        self.assertEqual(med.weekdays, [0, 2, 4])
+
+        # weekly=False limpa weekdays para None
+        med_daily = MedicationCreate(
+            name="Losartana",
+            dosage="50mg",
+            start_date="2026-07-01",
+            continuous_use=True,
+            weekly=False,
+            weekdays=[0, 2],
+            schedules=[MedicationSchedule(scheduled_time="08:00")],
+        )
+        self.assertIsNone(med_daily.weekdays)
+
+        # Dia fora de 0..6 lança ValidationError
+        with self.assertRaises(ValidationError):
+            MedicationCreate(
+                name="Vitamina D",
+                dosage="7000 UI",
+                start_date="2026-07-01",
+                continuous_use=True,
+                weekly=True,
+                weekdays=[0, 7],
+                schedules=[MedicationSchedule(scheduled_time="08:00")],
+            )
+
+    def test_generate_doses_weekdays_vs_fallback(self):
+        from app.routes.prescriptions import _generate_doses
+
+        cur = MagicMock()
+        _generate_doses(cur, 1, 2, "2026-07-01", "2026-07-31", False, weekly=True, weekdays=[0, 2, 4])
+        sql, params = cur.execute.call_args[0]
+        self.assertIn("EXTRACT(ISODOW FROM gs)::int - 1", sql)
+        self.assertIn("'1 day'::interval", sql)
+        self.assertEqual(params[-1], [0, 2, 4])
+
+        # Fallback: weekly=True e weekdays=None usa intervalo de 7 dias
+        cur.reset_mock()
+        _generate_doses(cur, 1, 2, "2026-07-01", "2026-07-31", False, weekly=True, weekdays=None)
+        sql_fb, _ = cur.execute.call_args[0]
+        self.assertIn("'7 days'::interval", sql_fb)
+        self.assertNotIn("ISODOW", sql_fb)
+
+    @patch("app.routes.prescriptions._generate_doses")
+    @patch("app.routes.prescriptions.get_connection")
+    def test_patch_weekdays_triggers_dose_regeneration(self, mock_conn, mock_gen):
+        cursor = MagicMock()
+        # 1. _assert_doctor_owns_prescription -> (1,)
+        # 2. medication lookup by medication_id -> (5,)
+        # 3. SELECT start_date, end_date, continuous_use, weekly, weekdays -> (...)
+        cursor.fetchone.side_effect = [
+            (1,),
+            (5,),
+            (date(2026, 7, 1), None, True, True, [0, 2, 4]),
+        ]
+        cursor.fetchall.return_value = [(7,)]  # existing schedules
+        mock_conn.return_value.cursor.return_value = cursor
+
+        status, _ = asgi_request(
+            "PATCH",
+            "/prescriptions/1",
+            headers={"Authorization": f"Bearer {self.doctor_token}"},
+            json_body={
+                "medications": [
+                    {"medication_id": 5, "weekly": True, "weekdays": [0, 2, 4]}
+                ]
+            },
+        )
+        self.assertEqual(status, 200)
+        mock_gen.assert_called_once()
+        self.assertTrue(mock_gen.call_args[0][6])
+        self.assertEqual(mock_gen.call_args[0][7], [0, 2, 4])
+
+    @patch("app.scheduler.get_connection")
+    def test_renew_continuous_respects_weekdays(self, mock_conn):
+        from app.scheduler import renew_continuous_medications
+
+        cursor = MagicMock()
+        cursor.fetchall.return_value = [(5, 7, True, [0, 2, 4], date(2026, 12, 20))]
+        mock_conn.return_value.cursor.return_value = cursor
+
+        renew_continuous_medications()
+        insert_sql, insert_params = cursor.execute.call_args_list[-1][0]
+        self.assertIn("EXTRACT(ISODOW FROM gs)::int - 1", insert_sql)
+        self.assertEqual(insert_params[-1], [0, 2, 4])
 
     @patch("app.routes.webhook.send_freeform_text")
     @patch("app.routes.webhook.validate_twilio_request", return_value=True)
