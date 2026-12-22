@@ -235,7 +235,7 @@ def login_doctor(request: Request, user: DoctorLogin):
         and secrets.compare_digest(email_input, admin_email)
         and secrets.compare_digest(user.password, admin_password)
     ):
-        admin_name = os.getenv("ADMIN_NAME", "Equipe EloMedic").strip() or "Equipe EloMedic"
+        admin_name = os.getenv("ADMIN_NAME", "Equipe Elomedic").strip() or "Equipe Elomedic"
         token = create_access_token({"sub": "0", "role": "admin"})
         return {
             "access_token": token,
@@ -331,7 +331,7 @@ def login_patient(request: Request, user: PatientLogin):
 def get_me(current_user: dict = Depends(get_current_user)):
     user_id = int(current_user.get("sub"))
     if current_user.get("role") == "admin" and user_id == 0:
-        admin_name = os.getenv("ADMIN_NAME", "Equipe EloMedic").strip() or "Equipe EloMedic"
+        admin_name = os.getenv("ADMIN_NAME", "Equipe Elomedic").strip() or "Equipe Elomedic"
         return {
             "user_id": 0,
             "name": admin_name,
