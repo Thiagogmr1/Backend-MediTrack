@@ -416,5 +416,139 @@ class TestSecurityAndRoutes(unittest.TestCase):
         self.assertIn("UPDATE doses SET status = 'taken'", executed_sqls)
 
 
+class TestDoctorMetrics(unittest.TestCase):
+    def setUp(self):
+        self.doctor_token = create_access_token({"sub": "1", "role": "doctor"})
+        self.patient_token = create_access_token({"sub": "2", "role": "patient"})
+
+    def test_metrics_isolation_and_auth(self):
+        # Sem token -> 401
+        status, _ = asgi_request("GET", "/dashboard/metrics/1")
+        self.assertEqual(status, 401)
+
+        # Paciente tentando acessar -> 403
+        status, _ = asgi_request(
+            "GET",
+            "/dashboard/metrics/1",
+            headers={"Authorization": f"Bearer {self.patient_token}"},
+        )
+        self.assertEqual(status, 403)
+
+        # Médico 1 tentando acessar métricas do médico 2 -> 403
+        status, _ = asgi_request(
+            "GET",
+            "/dashboard/metrics/2",
+            headers={"Authorization": f"Bearer {self.doctor_token}"},
+        )
+        self.assertEqual(status, 403)
+
+    @patch("app.routes.dashboard.today_brt", return_value=date(2026, 10, 10))
+    @patch("app.routes.dashboard.get_connection")
+    def test_metrics_zero_reminders_no_division_by_zero(self, mock_conn, _mock_today):
+        cursor = MagicMock()
+        # 1. prescriptions summary
+        cursor.fetchone.return_value = (1, 1, 2)
+        # 2. patient_rows (1 paciente sem lembretes e sem birth_date) + 3. weekly_rows (vazio)
+        cursor.fetchall.side_effect = [
+            [(10, "Paciente Novo", None, 2, 0, 0, 0, 0, None, None)],
+            [],
+        ]
+        mock_conn.return_value.cursor.return_value = cursor
+
+        status, body = asgi_request(
+            "GET",
+            "/dashboard/metrics/1",
+            headers={"Authorization": f"Bearer {self.doctor_token}"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["summary"]["total_patients"], 1)
+        self.assertEqual(body["summary"]["patients_with_reminders"], 0)
+        self.assertEqual(body["summary"]["reminders_sent"], 0)
+        self.assertIsNone(body["summary"]["confirmation_rate"])
+        self.assertIsNone(body["summary"]["interaction_rate"])
+        self.assertIsNone(body["summary"]["first_dose_date"])
+        self.assertIsNone(body["summary"]["last_reminder_date"])
+        self.assertEqual(body["summary"]["monitoring_days"], 0)
+        self.assertEqual(body["age_summary"], {"average": None, "median": None, "min": None, "max": None})
+        self.assertEqual(
+            [g["group"] for g in body["by_age_group"]],
+            ["Até 29", "30 a 44", "45 a 59", "60 ou mais"],
+        )
+        self.assertTrue(all(g["confirmation_rate"] is None for g in body["by_age_group"]))
+        self.assertEqual(body["weekly_evolution"], [])
+        self.assertEqual(len(body["by_patient"]), 1)
+        self.assertIsNone(body["by_patient"][0]["confirmation_rate"])
+        self.assertIsNone(body["by_patient"][0]["interaction_rate"])
+
+    @patch("app.routes.dashboard.today_brt", return_value=date(2026, 10, 10))
+    @patch("app.routes.dashboard.get_connection")
+    def test_metrics_consistency_sql_filters_and_calculations(self, mock_conn, _mock_today):
+        cursor = MagicMock()
+        # 1. total_prescriptions=5, active_prescriptions=4, total_medications=8
+        cursor.fetchone.return_value = (5, 4, 8)
+        # 2. 4 pacientes em todas as faixas etárias (incluindo 1 paciente com 0 lembretes)
+        #    Idades em 2026-10-10: 25 (Até 29), 35 (30 a 44), 52 (45 a 59), 65 (60 ou mais)
+        cursor.fetchall.side_effect = [
+            [
+                (11, "Ana", date(2001, 5, 1), 1, 20, 10, 10, 6, date(2026, 9, 1), date(2026, 9, 10)),
+                (12, "Bruno", date(1991, 1, 1), 2, 0, 0, 0, 0, None, None),
+                (13, "Carla", date(1974, 3, 1), 3, 40, 36, 20, 18, date(2026, 9, 5), date(2026, 9, 25)),
+                (14, "Dario", date(1961, 8, 1), 2, 40, 38, 20, 19, date(2026, 9, 10), date(2026, 9, 30)),
+            ],
+            # 3. weekly_evolution somando exatamente 100 enviados e 84 confirmados
+            [
+                (date(2026, 8, 31), 20, 10),
+                (date(2026, 9, 7), 40, 36),
+                (date(2026, 9, 14), 40, 38),
+            ],
+        ]
+        mock_conn.return_value.cursor.return_value = cursor
+
+        status, body = asgi_request(
+            "GET",
+            "/dashboard/metrics/1",
+            headers={"Authorization": f"Bearer {self.doctor_token}"},
+        )
+        self.assertEqual(status, 200)
+
+        summary = body["summary"]
+        by_patient = body["by_patient"]
+        by_age_group = body["by_age_group"]
+        weekly = body["weekly_evolution"]
+
+        # Consistência matemática entre summary, by_patient, by_age_group e weekly_evolution
+        self.assertEqual(summary["total_patients"], 4)
+        self.assertEqual(summary["patients_with_reminders"], 3)
+        self.assertEqual(summary["patients_who_confirmed"], 3)
+        self.assertEqual(summary["reminders_sent"], sum(p["reminders_sent"] for p in by_patient))
+        self.assertEqual(summary["reminders_confirmed"], sum(p["reminders_confirmed"] for p in by_patient))
+        self.assertEqual(summary["reminders_sent"], sum(g["reminders_sent"] for g in by_age_group))
+        self.assertEqual(summary["reminders_confirmed"], sum(g["reminders_confirmed"] for g in by_age_group))
+        self.assertEqual(summary["reminders_sent"], sum(w["reminders_sent"] for w in weekly))
+        self.assertEqual(summary["reminders_confirmed"], sum(w["reminders_confirmed"] for w in weekly))
+        self.assertEqual(summary["patient_days_with_reminder"], sum(p["patient_days_with_reminder"] for p in by_patient))
+        self.assertEqual(summary["patient_days_with_interaction"], sum(p["patient_days_with_interaction"] for p in by_patient))
+
+        # Valores exatos esperados
+        self.assertEqual(summary["confirmation_rate"], 84.0)
+        self.assertEqual(summary["interaction_rate"], 86.0)
+        self.assertEqual(summary["first_dose_date"], "2026-09-01")
+        self.assertEqual(summary["last_reminder_date"], "2026-09-30")
+        self.assertEqual(summary["monitoring_days"], 30)
+
+        # Idades: [25, 35, 52, 65] -> avg=44.2 (44.25), median=43.5, min=25, max=65
+        self.assertEqual(body["age_summary"], {"average": 44.2, "median": 43.5, "min": 25, "max": 65})
+        self.assertEqual(
+            [g["group"] for g in by_age_group],
+            ["Até 29", "30 a 44", "45 a 59", "60 ou mais"],
+        )
+
+        # Garante via SQL que doses futuras (reminder_sent = FALSE) são excluídas e patient_days usa DISTINCT
+        executed_sqls = " ".join(str(call.args[0]) for call in cursor.execute.call_args_list)
+        self.assertIn("d.reminder_sent = TRUE", executed_sqls)
+        self.assertIn("COUNT(DISTINCT d.scheduled_date)", executed_sqls)
+        self.assertIn("DATE_TRUNC('week', d.scheduled_date)::date", executed_sqls)
+
+
 if __name__ == "__main__":
     unittest.main()
