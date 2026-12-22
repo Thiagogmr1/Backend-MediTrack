@@ -1,10 +1,11 @@
 from datetime import datetime, timedelta, timezone
+import os
+import secrets
 from jose import JWTError, jwt
 from passlib.context import CryptContext
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from dotenv import load_dotenv
-import os
 
 load_dotenv()
 
@@ -56,3 +57,21 @@ def require_role(role: str):
             )
         return current_user
     return role_checker
+
+
+def require_admin_key(
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+):
+    """Restringe rotas internas exclusivamente à equipe autorizada via header X-Admin-Key."""
+    expected_key = os.getenv("ADMIN_API_KEY", "").strip()
+    if not expected_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Cadastro interno indisponível (ADMIN_API_KEY não configurada)",
+        )
+    if not x_admin_key or not secrets.compare_digest(x_admin_key.strip(), expected_key):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acesso restrito à equipe interna",
+        )
+    return True

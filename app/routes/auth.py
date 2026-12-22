@@ -3,7 +3,14 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from app.auth import hash_password, verify_password, create_access_token, get_current_user, require_role
+from app.auth import (
+    hash_password,
+    verify_password,
+    create_access_token,
+    get_current_user,
+    require_role,
+    require_admin_key,
+)
 from app.database import get_connection
 from app.limiter import limiter
 from app.services import consent_service
@@ -44,27 +51,45 @@ class PatientLogin(BaseModel):
 
 
 # -------------------------
-# REGISTER DOCTOR
+# REGISTER DOCTOR (USO INTERNO RESTRITO À EQUIPE)
 # -------------------------
 
-@router.post("/register/doctor")
-def register_doctor(user: DoctorRegister):
+def _create_doctor_account(user: DoctorRegister) -> dict:
+    name = user.name.strip()
+    email = user.email.strip().lower()
+    password = user.password
+
+    if len(name) < 2:
+        raise HTTPException(status_code=400, detail="Nome inválido (mínimo 2 caracteres)")
+    if "@" not in email or "." not in email.split("@")[-1]:
+        raise HTTPException(status_code=400, detail="Email inválido")
+    if len(password) < 6:
+        raise HTTPException(status_code=400, detail="Senha muito curta (mínimo 6 caracteres)")
+
+    birth_date = user.birth_date.strip() if user.birth_date else None
+    if birth_date == "":
+        birth_date = None
+
     conn = get_connection()
     cursor = conn.cursor()
     try:
-        email = user.email.strip().lower()
         cursor.execute("SELECT id FROM users WHERE LOWER(email) = %s", (email,))
         if cursor.fetchone():
             raise HTTPException(status_code=400, detail="Email já cadastrado")
 
-        hashed = hash_password(user.password)
+        hashed = hash_password(password)
         cursor.execute(
             "INSERT INTO users (name, email, password, role, birth_date) VALUES (%s, %s, %s, %s, %s) RETURNING id",
-            (user.name.strip(), email, hashed, "doctor", user.birth_date),
+            (name, email, hashed, "doctor", birth_date),
         )
         user_id = cursor.fetchone()[0]
         conn.commit()
-        return {"message": "Médico cadastrado com sucesso!", "user_id": user_id}
+        return {
+            "message": "Médico cadastrado com sucesso!",
+            "user_id": user_id,
+            "name": name,
+            "email": email,
+        }
 
     except HTTPException:
         raise
@@ -75,6 +100,38 @@ def register_doctor(user: DoctorRegister):
     finally:
         cursor.close()
         conn.close()
+
+
+@router.get("/internal/verify")
+@limiter.limit("10/minute")
+def verify_internal_access(
+    request: Request,
+    _authorized: bool = Depends(require_admin_key),
+):
+    """Valida a chave de acesso da equipe antes de liberar a tela interna de cadastro."""
+    return {"authorized": True}
+
+
+@router.post("/internal/doctors", status_code=201)
+@limiter.limit("15/minute")
+def create_internal_doctor(
+    request: Request,
+    user: DoctorRegister,
+    _authorized: bool = Depends(require_admin_key),
+):
+    """Cadastra uma conta de médico (uso exclusivo da equipe interna via X-Admin-Key)."""
+    return _create_doctor_account(user)
+
+
+@router.post("/register/doctor")
+@limiter.limit("15/minute")
+def register_doctor(
+    request: Request,
+    user: DoctorRegister,
+    _authorized: bool = Depends(require_admin_key),
+):
+    """Rota legada protegida pelo mesmo controle de acesso interno (sem cadastro público)."""
+    return _create_doctor_account(user)
 
 
 # -------------------------

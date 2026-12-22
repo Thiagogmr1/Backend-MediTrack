@@ -550,5 +550,101 @@ class TestDoctorMetrics(unittest.TestCase):
         self.assertIn("DATE_TRUNC('week', d.scheduled_date)::date", executed_sqls)
 
 
+class TestInternalDoctorRegistration(unittest.TestCase):
+    def setUp(self):
+        self.doctor_token = create_access_token({"sub": "1", "role": "doctor"})
+        self.valid_payload = {
+            "name": "Dra. Sofia Lima",
+            "email": "sofia@elomedic.com",
+            "password": "senha_segura_123",
+            "birth_date": "1988-04-12",
+        }
+
+    def test_internal_endpoints_fail_closed_without_env_key(self):
+        with patch.dict(os.environ, {"ADMIN_API_KEY": ""}, clear=False):
+            status, _ = asgi_request(
+                "GET",
+                "/auth/internal/verify",
+                headers={"X-Admin-Key": "qualquer-coisa"},
+            )
+            self.assertEqual(status, 503)
+
+    def test_internal_endpoints_reject_unauthorized_and_regular_doctors(self):
+        with patch.dict(os.environ, {"ADMIN_API_KEY": "chave-super-secreta"}, clear=False):
+            # Sem header -> 403
+            s1, _ = asgi_request("POST", "/auth/internal/doctors", json_body=self.valid_payload)
+            self.assertEqual(s1, 403)
+
+            # Chave errada -> 403
+            s2, _ = asgi_request(
+                "POST",
+                "/auth/internal/doctors",
+                headers={"X-Admin-Key": "chave-errada"},
+                json_body=self.valid_payload,
+            )
+            self.assertEqual(s2, 403)
+
+            # Médico comum autenticado com JWT mas sem X-Admin-Key -> 403
+            s3, _ = asgi_request(
+                "POST",
+                "/auth/internal/doctors",
+                headers={"Authorization": f"Bearer {self.doctor_token}"},
+                json_body=self.valid_payload,
+            )
+            self.assertEqual(s3, 403)
+
+            # Rota legada /auth/register/doctor também bloqueada para público -> 403
+            s4, _ = asgi_request("POST", "/auth/register/doctor", json_body=self.valid_payload)
+            self.assertEqual(s4, 403)
+
+    def test_internal_verify_with_valid_key(self):
+        with patch.dict(os.environ, {"ADMIN_API_KEY": "chave-super-secreta"}, clear=False):
+            status, body = asgi_request(
+                "GET",
+                "/auth/internal/verify",
+                headers={"X-Admin-Key": "chave-super-secreta"},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(body, {"authorized": True})
+
+    @patch("app.routes.auth.get_connection")
+    def test_internal_create_doctor_success_and_validations(self, mock_conn):
+        cursor = MagicMock()
+        mock_conn.return_value.cursor.return_value = cursor
+
+        with patch.dict(os.environ, {"ADMIN_API_KEY": "chave-super-secreta"}, clear=False):
+            # 1. Criação com sucesso -> 201
+            cursor.fetchone.side_effect = [None, (42,)]
+            status, body = asgi_request(
+                "POST",
+                "/auth/internal/doctors",
+                headers={"X-Admin-Key": "chave-super-secreta"},
+                json_body=self.valid_payload,
+            )
+            self.assertEqual(status, 201)
+            self.assertEqual(body["user_id"], 42)
+            self.assertEqual(body["email"], "sofia@elomedic.com")
+
+            # 2. Email duplicado -> 400
+            cursor.fetchone.side_effect = [(42,)]
+            status_dup, body_dup = asgi_request(
+                "POST",
+                "/auth/internal/doctors",
+                headers={"X-Admin-Key": "chave-super-secreta"},
+                json_body=self.valid_payload,
+            )
+            self.assertEqual(status_dup, 400)
+            self.assertIn("Email já cadastrado", body_dup["detail"])
+
+            # 3. Senha curta -> 400
+            status_pwd, _ = asgi_request(
+                "POST",
+                "/auth/internal/doctors",
+                headers={"X-Admin-Key": "chave-super-secreta"},
+                json_body={**self.valid_payload, "password": "123"},
+            )
+            self.assertEqual(status_pwd, 400)
+
+
 if __name__ == "__main__":
     unittest.main()
