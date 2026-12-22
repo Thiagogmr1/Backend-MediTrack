@@ -31,6 +31,7 @@ class DoctorRegister(BaseModel):
     email: str
     password: str
     birth_date: Optional[str] = None
+    gender: Optional[str] = None
 
 
 class PatientRegister(BaseModel):
@@ -55,10 +56,24 @@ class PatientLogin(BaseModel):
 # REGISTER DOCTOR (USO INTERNO RESTRITO À EQUIPE)
 # -------------------------
 
+def _normalize_gender(gender: Optional[str]) -> Optional[str]:
+    if gender is None:
+        return None
+    cleaned = gender.strip().upper()
+    if not cleaned:
+        return None
+    if cleaned in ("M", "MALE", "MASCULINO"):
+        return "M"
+    if cleaned in ("F", "FEMALE", "FEMININO"):
+        return "F"
+    raise HTTPException(status_code=400, detail="Gênero inválido (use 'M' ou 'F')")
+
+
 def _create_doctor_account(user: DoctorRegister) -> dict:
     name = user.name.strip()
     email = user.email.strip().lower()
     password = user.password
+    gender = _normalize_gender(user.gender)
 
     if len(name) < 2:
         raise HTTPException(status_code=400, detail="Nome inválido (mínimo 2 caracteres)")
@@ -80,8 +95,8 @@ def _create_doctor_account(user: DoctorRegister) -> dict:
 
         hashed = hash_password(password)
         cursor.execute(
-            "INSERT INTO users (name, email, password, role, birth_date) VALUES (%s, %s, %s, %s, %s) RETURNING id",
-            (name, email, hashed, "doctor", birth_date),
+            "INSERT INTO users (name, email, password, role, birth_date, gender) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+            (name, email, hashed, "doctor", birth_date, gender),
         )
         user_id = cursor.fetchone()[0]
         conn.commit()
@@ -90,6 +105,7 @@ def _create_doctor_account(user: DoctorRegister) -> dict:
             "user_id": user_id,
             "name": name,
             "email": email,
+            "gender": gender,
         }
 
     except HTTPException:
@@ -227,13 +243,14 @@ def login_doctor(request: Request, user: DoctorLogin):
             "user_id": 0,
             "name": admin_name,
             "role": "admin",
+            "gender": None,
         }
 
     conn = get_connection()
     cursor = conn.cursor()
     try:
         cursor.execute(
-            "SELECT id, name, password, role FROM users WHERE LOWER(email) = %s AND role IN ('doctor', 'admin')",
+            "SELECT id, name, password, role, gender FROM users WHERE LOWER(email) = %s AND role IN ('doctor', 'admin')",
             (email_input,),
         )
         db_user = cursor.fetchone()
@@ -248,6 +265,7 @@ def login_doctor(request: Request, user: DoctorLogin):
             "user_id": db_user[0],
             "name": db_user[1],
             "role": db_user[3],
+            "gender": db_user[4],
         }
 
     except HTTPException:
@@ -318,12 +336,13 @@ def get_me(current_user: dict = Depends(get_current_user)):
             "user_id": 0,
             "name": admin_name,
             "role": "admin",
+            "gender": None,
         }
 
     conn = get_connection()
     cursor = conn.cursor()
     try:
-        cursor.execute("SELECT id, name, role FROM users WHERE id = %s", (user_id,))
+        cursor.execute("SELECT id, name, role, gender FROM users WHERE id = %s", (user_id,))
         row = cursor.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Usuário não encontrado")
@@ -331,6 +350,7 @@ def get_me(current_user: dict = Depends(get_current_user)):
             "user_id": row[0],
             "name": row[1],
             "role": row[2],
+            "gender": row[3],
         }
     finally:
         cursor.close()

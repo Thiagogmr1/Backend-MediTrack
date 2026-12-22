@@ -560,6 +560,7 @@ class TestInternalDoctorRegistration(unittest.TestCase):
             "email": "sofia@elomedic.com",
             "password": "senha_segura_123",
             "birth_date": "1988-04-12",
+            "gender": "F",
         }
 
     def test_admin_login_via_doctor_login_card_and_auth_me(self):
@@ -627,19 +628,29 @@ class TestInternalDoctorRegistration(unittest.TestCase):
         cursor = MagicMock()
         mock_conn.return_value.cursor.return_value = cursor
 
-        # 1. Criação com sucesso usando JWT admin -> 201
+        # 1. Criação com sucesso usando JWT admin -> 201 (normalizando gender)
         cursor.fetchone.side_effect = [None, (42,)]
         status, body = asgi_request(
             "POST",
             "/auth/internal/doctors",
             headers={"Authorization": f"Bearer {self.admin_token}"},
-            json_body=self.valid_payload,
+            json_body={**self.valid_payload, "gender": "feminino"},
         )
         self.assertEqual(status, 201)
         self.assertEqual(body["user_id"], 42)
         self.assertEqual(body["email"], "sofia@elomedic.com")
+        self.assertEqual(body["gender"], "F")
 
-        # 2. Email duplicado -> 400
+        # 2. Gênero inválido -> 400
+        status_gen, _ = asgi_request(
+            "POST",
+            "/auth/internal/doctors",
+            headers={"Authorization": f"Bearer {self.admin_token}"},
+            json_body={**self.valid_payload, "gender": "X"},
+        )
+        self.assertEqual(status_gen, 400)
+
+        # 3. Email duplicado -> 400
         cursor.fetchone.side_effect = [(42,)]
         status_dup, body_dup = asgi_request(
             "POST",
@@ -650,7 +661,7 @@ class TestInternalDoctorRegistration(unittest.TestCase):
         self.assertEqual(status_dup, 400)
         self.assertIn("Email já cadastrado", body_dup["detail"])
 
-        # 3. Senha curta -> 400
+        # 4. Senha curta -> 400
         status_pwd, _ = asgi_request(
             "POST",
             "/auth/internal/doctors",
@@ -658,6 +669,32 @@ class TestInternalDoctorRegistration(unittest.TestCase):
             json_body={**self.valid_payload, "password": "123"},
         )
         self.assertEqual(status_pwd, 400)
+
+    @patch("app.routes.auth.verify_password", return_value=True)
+    @patch("app.routes.auth.get_connection")
+    def test_doctor_login_and_me_return_gender(self, mock_conn, _mock_verify):
+        cursor = MagicMock()
+        cursor.fetchone.side_effect = [
+            (7, "Sofia Lima", "hashed", "doctor", "F"),  # /auth/login/doctor
+            (7, "Sofia Lima", "doctor", "F"),            # /auth/me
+        ]
+        mock_conn.return_value.cursor.return_value = cursor
+
+        status, body = asgi_request(
+            "POST",
+            "/auth/login/doctor",
+            json_body={"email": "sofia@elomedic.com", "password": "senha_segura_123"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["gender"], "F")
+
+        me_status, me_body = asgi_request(
+            "GET",
+            "/auth/me",
+            headers={"Authorization": f"Bearer {body['access_token']}"},
+        )
+        self.assertEqual(me_status, 200)
+        self.assertEqual(me_body["gender"], "F")
 
 
 if __name__ == "__main__":
