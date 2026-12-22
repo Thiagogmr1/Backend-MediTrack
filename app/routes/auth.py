@@ -1,4 +1,6 @@
 import logging
+import os
+import secrets
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
@@ -9,7 +11,6 @@ from app.auth import (
     create_access_token,
     get_current_user,
     require_role,
-    require_admin_key,
 )
 from app.database import get_connection
 from app.limiter import limiter
@@ -102,24 +103,14 @@ def _create_doctor_account(user: DoctorRegister) -> dict:
         conn.close()
 
 
-@router.get("/internal/verify")
-@limiter.limit("10/minute")
-def verify_internal_access(
-    request: Request,
-    _authorized: bool = Depends(require_admin_key),
-):
-    """Valida a chave de acesso da equipe antes de liberar a tela interna de cadastro."""
-    return {"authorized": True}
-
-
 @router.post("/internal/doctors", status_code=201)
 @limiter.limit("15/minute")
 def create_internal_doctor(
     request: Request,
     user: DoctorRegister,
-    _authorized: bool = Depends(require_admin_key),
+    _current_user: dict = Depends(require_role("admin")),
 ):
-    """Cadastra uma conta de médico (uso exclusivo da equipe interna via X-Admin-Key)."""
+    """Cadastra uma conta de médico (uso exclusivo da equipe interna autenticada com role 'admin')."""
     return _create_doctor_account(user)
 
 
@@ -128,7 +119,7 @@ def create_internal_doctor(
 def register_doctor(
     request: Request,
     user: DoctorRegister,
-    _authorized: bool = Depends(require_admin_key),
+    _current_user: dict = Depends(require_role("admin")),
 ):
     """Rota legada protegida pelo mesmo controle de acesso interno (sem cadastro público)."""
     return _create_doctor_account(user)
@@ -217,12 +208,33 @@ def register_patient(
 @router.post("/login/doctor")
 @limiter.limit("5/minute")
 def login_doctor(request: Request, user: DoctorLogin):
+    email_input = user.email.strip().lower()
+
+    # Credencial interna da equipe (configurada via variáveis de ambiente, sem alterar o banco)
+    admin_email = os.getenv("ADMIN_EMAIL", "").strip().lower()
+    admin_password = os.getenv("ADMIN_PASSWORD", "")
+    if (
+        admin_email
+        and admin_password
+        and secrets.compare_digest(email_input, admin_email)
+        and secrets.compare_digest(user.password, admin_password)
+    ):
+        admin_name = os.getenv("ADMIN_NAME", "Equipe EloMedic").strip() or "Equipe EloMedic"
+        token = create_access_token({"sub": "0", "role": "admin"})
+        return {
+            "access_token": token,
+            "token_type": "bearer",
+            "user_id": 0,
+            "name": admin_name,
+            "role": "admin",
+        }
+
     conn = get_connection()
     cursor = conn.cursor()
     try:
         cursor.execute(
-            "SELECT id, name, password, role FROM users WHERE LOWER(email) = %s AND role = 'doctor'",
-            (user.email.strip().lower(),),
+            "SELECT id, name, password, role FROM users WHERE LOWER(email) = %s AND role IN ('doctor', 'admin')",
+            (email_input,),
         )
         db_user = cursor.fetchone()
 
@@ -299,10 +311,18 @@ def login_patient(request: Request, user: PatientLogin):
 
 @router.get("/me")
 def get_me(current_user: dict = Depends(get_current_user)):
+    user_id = int(current_user.get("sub"))
+    if current_user.get("role") == "admin" and user_id == 0:
+        admin_name = os.getenv("ADMIN_NAME", "Equipe EloMedic").strip() or "Equipe EloMedic"
+        return {
+            "user_id": 0,
+            "name": admin_name,
+            "role": "admin",
+        }
+
     conn = get_connection()
     cursor = conn.cursor()
     try:
-        user_id = int(current_user.get("sub"))
         cursor.execute("SELECT id, name, role FROM users WHERE id = %s", (user_id,))
         row = cursor.fetchone()
         if not row:
