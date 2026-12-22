@@ -1,6 +1,6 @@
-# Hello Magic Backend (`medication-adherence-api`)
+# Elomedic Backend (`medication-adherence-api`)
 
-Backend em FastAPI da plataforma **Hello Magic**, responsável pelo acompanhamento de adesão medicamentosa, lembretes automatizados via WhatsApp (Twilio), controle de consentimento LGPD/opt-out e painel analítico para médicos e pacientes.
+Backend em FastAPI da plataforma **Elomedic**, responsável pelo acompanhamento de adesão medicamentosa, lembretes automatizados via WhatsApp (Twilio), controle de consentimento LGPD/opt-out e painel analítico para médicos e pacientes.
 
 ---
 
@@ -19,8 +19,10 @@ Backend em FastAPI da plataforma **Hello Magic**, responsável pelo acompanhamen
 ```text
 main.py
 Procfile
+.env.example
 migrations/
-└── 001_consent_and_whatsapp_schema.sql
+├── 001_consent_and_whatsapp_schema.sql
+└── 002_medications_weekdays.sql
 app/
 ├── auth.py
 ├── database.py
@@ -49,6 +51,7 @@ tests/
 Execute os scripts em `migrations/` no PostgreSQL (ex.: via pgAdmin). Os scripts são idempotentes:
 
 - `migrations/001_consent_and_whatsapp_schema.sql`: cria `patient_consent`, `consent_status_history`, `processed_whatsapp_messages`, índice único em `dose_logs(dose_id, patient_id)` e backfill de consentimento `pending` para pacientes legados.
+- `migrations/002_medications_weekdays.sql`: adiciona a coluna `weekdays INTEGER[]` em `medications` para suporte a dias específicos da semana em prescrições semanais.
 
 ---
 
